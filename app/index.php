@@ -1,0 +1,1919 @@
+<?php
+/**
+ * index.php — приложение «Согласование договоров».
+ *
+ * Логика:
+ *   1. сотрудник создаёт согласование: компания, исполнители, наблюдатели;
+ *   2. приложение создаёт задачу в Битрикс24 и строку реестра в списке;
+ *   3. обсуждение идёт в задаче;
+ *   4. инициатор возвращается в приложение, нажимает «Согласовано»
+ *      и прикладывает скан договора;
+ *   5. проверяющий (назначается в настройках) нажимает «Всё верно» —
+ *      договор согласован, задача закрывается.
+ */
+
+declare(strict_types=1);
+
+ob_start();
+
+define('B24_APP', true);
+require_once __DIR__ . '/b24.php';
+require_once __DIR__ . '/contracts.php';
+require_once __DIR__ . '/registry_setup.php';
+require_once __DIR__ . '/actions.php';
+
+/* ==================================================================
+ * AJAX
+ * ================================================================== */
+
+$requestMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+$action = (string)($_POST['action'] ?? '');
+
+if ($requestMethod === 'POST' && $action !== '') {
+    switch ($action) {
+        case 'companies':
+            b24_action_companies();
+            break;
+        case 'create_contract':
+            b24_action_create_contract();
+            break;
+        case 'confirm_contract':
+            b24_action_confirm_contract();
+            break;
+        case 'approve_contract':
+            b24_action_approve_contract();
+            break;
+        case 'reject_contract':
+            b24_action_reject_contract();
+            break;
+        case 'contracts':
+            b24_action_contracts();
+            break;
+        case 'save_settings':
+            b24_action_save_settings();
+            break;
+        case 'setup_registry':
+            b24_action_setup_registry();
+            break;
+    }
+    b24_json(['error' => 'Неизвестное действие'], 400);
+}
+
+/* ==================================================================
+ * Открытие приложения
+ * ================================================================== */
+
+$frame = b24_frame_auth();
+if ($frame === null) {
+    b24_page_outside();
+    exit;
+}
+
+$portal = b24_portal();
+if ($portal !== null && !b24_application_token_ok($portal, $frame)) {
+    b24_log('open: отклонён запрос с чужим APPLICATION_TOKEN');
+    b24_page_error(403, 'Запрос пришёл не от Битрикс24', 'Постоянный токен приложения не совпадает с сохранённым.');
+    exit;
+}
+
+$portal = b24_ensure_portal($frame, $portal);
+
+$boot = b24_bootstrap_user($frame);
+if (isset($boot['error'])) {
+    $error = $boot['error'];
+    b24_log('open: не удалось получить сотрудника', [
+        'error' => (string)($error['error'] ?? ''),
+        'desc'  => b24_clean($error['error_description'] ?? ''),
+    ]);
+    b24_page_error(
+        502,
+        'Не удалось подключиться к Битрикс24',
+        b24_error_hint($error),
+        [
+            'Код ошибки: ' . (string)($error['error'] ?? 'неизвестен'),
+            'Портал: ' . $portal['domain'],
+            'Проверьте права приложения: task, user, crm, lists, disk.',
+        ]
+    );
+    exit;
+}
+
+$ctx = $boot['ctx'];
+
+if (!is_file(b24_user_file((string)$ctx['key']))) {
+    b24_page_error(
+        500,
+        'Нет прав на запись',
+        'Приложение не может сохранить токены сотрудника в папку storage.',
+        [
+            'Проверьте права на папку: ' . b24_storage_dir(),
+            'Можно вынести хранилище за пределы сайта: B24_STORAGE_DIR в config.php.',
+        ]
+    );
+    exit;
+}
+
+$users = b24_all_users($ctx);
+b24_save_user($ctx);
+
+$usersById = [];
+foreach ($users as $user) {
+    $usersById[(int)($user['ID'] ?? 0)] = $user;
+}
+
+$me = (int)$ctx['user_id'];
+$selfName = (string)$ctx['user_name'];
+$isAdmin = b24_is_admin($me);
+$settings = b24_settings();
+$viewAll = b24_can_view_all($me, $settings);
+$domain = (string)$ctx['domain'];
+$expiresAt = (int)$ctx['expires_at'];
+$pageToken = b24_page_token_create((string)$ctx['key']);
+
+$companySource = strtolower(trim((string)B24_COMPANY_SOURCE));
+if (!in_array($companySource, ['crm', 'lists', 'manual'], true)) {
+    $companySource = 'manual';
+}
+
+$contracts = b24_contracts_visible_list(b24_contracts_all(), $me, $viewAll);
+
+$pendingApprovals = 0;
+foreach ($contracts as $contract) {
+    if (b24_contract_can_approve($contract, $me)) {
+        $pendingApprovals++;
+    }
+}
+
+$rowsHtml = b24_contract_rows_html($contracts, $me, $isAdmin);
+
+/* Предзаполнение наблюдателей из настроек. */
+$auditorPreselect = [];
+foreach (b24_ids($settings['default_auditors'] ?? []) as $auditorId) {
+    if (isset($usersById[$auditorId])) {
+        $auditorPreselect[] = ['id' => $auditorId, 'name' => b24_user_name($usersById[$auditorId])];
+    }
+}
+
+$executorPreselect = [];
+
+$viewAllPreselect = [];
+foreach (b24_ids($settings['view_all'] ?? []) as $viewAllId) {
+    if (isset($usersById[$viewAllId])) {
+        $viewAllPreselect[] = ['id' => $viewAllId, 'name' => b24_user_name($usersById[$viewAllId])];
+    }
+}
+
+/* Крайний срок по умолчанию: сегодня + 5 дней, 16:50, с переносом
+ * с субботы/воскресенья на понедельник. */
+$defaultDeadlineTime = '16:50';
+$defaultDeadline = new DateTime('now');
+$defaultDeadline->modify('+5 days');
+while ((int)$defaultDeadline->format('N') >= 6) {
+    $defaultDeadline->modify('+1 day');
+}
+$defaultDeadlineDate = $defaultDeadline->format('Y-m-d');
+
+/**
+ * Опции для select «сотрудник».
+ */
+function b24_select_users(array $users, int $selectedId = 0, bool $withEmpty = false): string
+{
+    $html = $withEmpty ? '<option value="">— выберите —</option>' : '';
+    foreach ($users as $user) {
+        $id = (int)($user['ID'] ?? 0);
+        if ($id <= 0) {
+            continue;
+        }
+        $name = b24_user_name($user);
+        $position = trim((string)($user['WORK_POSITION'] ?? ''));
+        $label = $name . ($position !== '' ? ' — ' . $position : '');
+        $html .= '<option value="' . $id . '"' . ($id === $selectedId ? ' selected' : '') . '>'
+            . b24_h($label) . '</option>';
+    }
+    return $html;
+}
+
+/**
+ * Компактный выбор сотрудников: поле с выбранными + выпадающий список.
+ *
+ * @param array $options firstRole, locked, placeholder
+ */
+function b24_people_picker(string $name, array $users, array $preselect, array $options = []): string
+{
+    $config = [
+        'name'      => $name,
+        'preselect' => array_values($preselect),
+    ];
+    if (!empty($options['firstRole'])) {
+        $config['firstRole'] = (string)$options['firstRole'];
+    }
+    if (!empty($options['locked'])) {
+        $config['locked'] = true;
+    }
+
+    $locked = !empty($options['locked']);
+    $placeholder = (string)($options['placeholder'] ?? 'Выберите сотрудников');
+
+    $html = '<div class="people' . ($locked ? ' is-locked' : '') . '" data-people="'
+        . b24_h(json_encode($config, JSON_UNESCAPED_UNICODE)) . '">';
+
+    $html .= '<div class="people__control" data-control tabindex="0" role="button" aria-haspopup="listbox">'
+        . '<span class="people__chips" data-chips></span>'
+        . '<span class="people__placeholder" data-placeholder>' . b24_h($placeholder) . '</span>'
+        . '<span class="people__caret">▾</span>'
+        . '</div>';
+
+    $html .= '<div class="people__dropdown" data-dropdown>'
+        . '<input type="search" class="people__search" placeholder="Найти сотрудника…" data-search>'
+        . '<div class="people__list" data-list>';
+
+    foreach ($users as $user) {
+        $id = (int)($user['ID'] ?? 0);
+        if ($id <= 0) {
+            continue;
+        }
+        $html .= '<label class="people__item" data-id="' . $id . '" data-name="' . b24_h(b24_user_name($user)) . '">'
+            . '<input type="checkbox" value="' . $id . '">'
+            . '<span>' . b24_h(b24_user_name($user)) . '</span>'
+            . '<span class="pos">' . b24_h((string)($user['WORK_POSITION'] ?? '')) . '</span>'
+            . '</label>';
+    }
+
+    $html .= '</div>'
+        . '<div class="people__footer"><button type="button" class="btn-small btn-ghost" data-done>Готово</button></div>'
+        . '</div></div>';
+
+    return $html;
+}
+
+
+$mapRows = '';
+foreach ((array)$settings['approvers'] as $initiatorId => $assignedApprovers) {
+    $initiatorId = (int)$initiatorId;
+    foreach (b24_normalize_approvers($assignedApprovers) as $assigned) {
+        $approverId = (int)$assigned['id'];
+        $stage = (int)$assigned['stage'];
+
+        $mapRows .= '<div class="map-row">'
+            . '<select data-map-initiator>' . b24_select_users($users, $initiatorId) . '</select>'
+            . '<span class="map-arrow">→</span>'
+            . '<select data-map-approver>' . b24_select_users($users, $approverId) . '</select>'
+            . '<select class="stage" data-map-stage>';
+        for ($stageOption = 1; $stageOption <= 3; $stageOption++) {
+            $mapRows .= '<option value="' . $stageOption . '"'
+                . ($stageOption === $stage ? ' selected' : '') . '>Стадия ' . $stageOption . '</option>';
+        }
+        $mapRows .= '</select>'
+            . '<button type="button" class="map-remove" data-map-remove title="Удалить">×</button>'
+            . '</div>';
+    }
+}
+
+$initials = '';
+$parts = preg_split('~\s+~u', $selfName) ?: [];
+foreach ($parts as $part) {
+    if ($part !== '') {
+        $initials .= function_exists('mb_substr') ? mb_substr($part, 0, 1) : substr($part, 0, 1);
+    }
+    if ((function_exists('mb_strlen') ? mb_strlen($initials) : strlen($initials)) >= 2) {
+        break;
+    }
+}
+$initials = function_exists('mb_strtoupper') ? mb_strtoupper($initials) : strtoupper($initials);
+
+header('Cache-Control: no-store');
+?>
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Согласование договоров</title>
+    <script src="https://api.bitrix24.tech/api/v1/"></script>
+    <script>
+        if (typeof window.BX24 === 'undefined') {
+            var b24Fallback = document.createElement('script');
+            b24Fallback.src = 'https://api.bitrix24.com/api/v1/';
+            document.head.appendChild(b24Fallback);
+        }
+    </script>
+    <style>
+        *{box-sizing:border-box}
+        body{margin:0;padding:18px;background:#f4f6f8;color:#1a1a1a;
+            font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:15px;line-height:1.45}
+        .wrap{max-width:1180px;margin:0 auto}
+        .topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;
+            margin-bottom:14px;flex-wrap:wrap}
+        h1{font-size:1.3rem;margin:0 0 2px}
+        h2{font-size:1.02rem;margin:0 0 10px}
+        .muted{color:#6b7280}
+        .small{font-size:.82rem}
+        .user{display:flex;align-items:center;gap:10px;background:#fff;border-radius:999px;
+            padding:5px 14px 5px 5px;box-shadow:0 1px 6px rgba(0,0,0,.06)}
+        .avatar{width:32px;height:32px;border-radius:50%;background:#2e5bff;color:#fff;display:flex;
+            align-items:center;justify-content:center;font-weight:600;font-size:.78rem}
+        .user__name{font-weight:600;font-size:.88rem}
+        .tabs{display:flex;gap:6px;margin-bottom:14px;flex-wrap:wrap}
+        .tab{background:none;border:1px solid #dfe3ec;border-radius:999px;padding:7px 16px;
+            font-size:.88rem;cursor:pointer;color:#4b5563;display:flex;align-items:center;gap:7px}
+        .tab:hover{border-color:#b9c6ff}
+        .tab.is-active{background:#2e5bff;border-color:#2e5bff;color:#fff}
+        .tab .count{background:rgba(255,255,255,.25);border-radius:999px;padding:0 7px;font-size:.75rem}
+        .card{background:#fff;border-radius:12px;padding:20px 22px;box-shadow:0 2px 12px rgba(0,0,0,.06);
+            margin-bottom:16px}
+        .panel{display:none}
+        .panel.is-active{display:block}
+        .field{margin-bottom:16px}
+        .field > label{display:block;font-weight:500;margin-bottom:6px;font-size:.9rem}
+        .field .help{color:#8b93a1;font-size:.78rem;margin-top:5px}
+        .row2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+        @media (max-width:760px){.row2{grid-template-columns:1fr}}
+        input[type=text],input[type=date],input[type=time],input[type=search],select,textarea{
+            width:100%;padding:10px 12px;border:1px solid #ccd0d9;border-radius:8px;font-size:.94rem;
+            font-family:inherit;background:#fff}
+        .field textarea{resize:vertical;min-height:152px}
+        .date-row{display:flex;gap:8px;align-items:center}
+        .date-row input[type=date]{flex:1 1 auto}
+        .date-row input[type=time]{flex:0 0 120px}
+        input:disabled{background:#f3f4f7;color:#9aa1ad}
+        .btn{background:#2e5bff;color:#fff;border:0;padding:11px 24px;font-size:.95rem;border-radius:8px;cursor:pointer}
+        .btn:hover{background:#1e46d9}
+        .btn:disabled{background:#99a8cc;cursor:not-allowed}
+        .btn-small{background:#2e5bff;color:#fff;border:0;padding:6px 12px;font-size:.8rem;border-radius:7px;cursor:pointer}
+        .btn-small:hover{background:#1e46d9}
+        .btn-small.btn-ok{background:#1f9d4d}
+        .btn-small.btn-ok:hover{background:#178040}
+        .btn-small.btn-ghost{background:#eef1f6;color:#374151}
+        .btn-small.btn-ghost:hover{background:#e3e7ef}
+        .btn-ghost{background:#eef1f6;color:#2e5bff;border:0;padding:9px 18px;border-radius:8px;cursor:pointer;font-size:.9rem}
+        .link{color:#2e5bff;text-decoration:none;font-size:.85rem}
+        .link:hover{text-decoration:underline}
+        .msg{display:none;padding:11px 14px;border-radius:8px;margin-top:12px;font-size:.88rem}
+        .msg.ok{display:block;background:#e6f7e6;color:#1d6b1d;border:1px solid #b8e0b8}
+        .msg.err{display:block;background:#fde8e8;color:#a12626;border:1px solid #f5b8b8}
+        .msg.warn{display:block;background:#fff4d6;color:#8a6100;border:1px solid #f0dca0}
+        /* компании */
+        .combo{position:relative}
+        .combo__list{position:absolute;z-index:30;left:0;right:0;top:calc(100% + 4px);background:#fff;
+            border:1px solid #dfe3ec;border-radius:10px;box-shadow:0 8px 24px rgba(16,24,40,.12);
+            max-height:260px;overflow:auto;display:none}
+        .combo__list.is-open{display:block}
+        .combo__item{padding:9px 12px;cursor:pointer;font-size:.9rem}
+        .combo__item:hover{background:#f5f8ff}
+        .combo__empty{padding:9px 12px;color:#8b93a1;font-size:.86rem}
+        .company-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+        .company-row .combo{flex:1 1 320px}
+        .checkbox{display:inline-flex;align-items:center;gap:8px;font-size:.86rem;color:#374151;cursor:pointer}
+        /* people picker: поле с выбранными + выпадающий список */
+        .field-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+        .field-head > label:first-child{font-weight:500;font-size:.9rem}
+        .people{position:relative}
+        .people__control{display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;min-height:44px;
+            padding:8px 34px 8px 10px;border:1px solid #ccd0d9;border-radius:8px;background:#fff;
+            cursor:pointer;text-align:left;position:relative}
+        .people__control:hover{border-color:#b9c6ff}
+        .people.is-open .people__control{border-color:#2e5bff}
+        .people.is-locked .people__control{background:#f7f8fa;cursor:default;border-color:#e2e6ee}
+        .people__chips{display:flex;gap:6px;flex-wrap:wrap}
+        .chip{display:inline-flex;align-items:center;gap:6px;background:#e8ecff;color:#26356e;
+            border-radius:999px;padding:4px 8px;font-size:.8rem;max-width:100%}
+        .chip--first{background:#2e5bff;color:#fff}
+        .chip__name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .chip__role{font-size:.7rem;opacity:.85}
+        .chip button{background:none;border:0;cursor:pointer;color:inherit;font-size:1rem;line-height:1;
+            padding:0 2px;opacity:.8}
+        .chip button:hover{opacity:1}
+        .people__placeholder{color:#9aa1ad;font-size:.9rem}
+        .people__caret{position:absolute;right:12px;top:50%;transform:translateY(-50%);color:#8b93a1;font-size:.8rem}
+        .people__dropdown{position:absolute;z-index:50;left:0;right:0;top:calc(100% + 6px);background:#fff;
+            border:1px solid #dfe3ec;border-radius:10px;box-shadow:0 14px 34px rgba(16,24,40,.18);
+            padding:10px;display:none}
+        .people.is-open .people__dropdown{display:block}
+        .people__search{margin-bottom:8px}
+        .people__list{max-height:240px;overflow:auto;border-top:1px solid #eef0f4}
+        .people__item{display:flex;gap:9px;align-items:center;padding:7px 4px;cursor:pointer;
+            border-bottom:1px solid #f1f3f7;font-size:.88rem}
+        .people__item:hover{background:#f5f8ff}
+        .people__item input{width:16px;height:16px;flex:0 0 16px}
+        .people__item .pos{color:#8b93a1;font-size:.78rem;margin-left:auto;text-align:right}
+        .people__footer{display:flex;justify-content:flex-end;padding-top:8px}
+        .people__hint{color:#8b93a1;font-size:.76rem;margin-top:6px}
+        /* таблица */
+        .table-tools{display:flex;justify-content:space-between;align-items:center;gap:12px;
+            flex-wrap:wrap;margin-bottom:10px}
+        .filters{display:flex;gap:6px;flex-wrap:wrap}
+        .filter{background:#fff;border:1px solid #dfe3ec;border-radius:999px;padding:6px 13px;
+            font-size:.82rem;cursor:pointer;color:#4b5563}
+        .filter.is-active{background:#eef1ff;border-color:#b9c6ff;color:#2e3f9e;font-weight:600}
+        table{width:100%;border-collapse:collapse;font-size:.85rem}
+        th,td{text-align:left;padding:9px 8px;border-bottom:1px solid #eef0f4;vertical-align:top}
+        th{font-weight:600;color:#4b5563;font-size:.73rem;text-transform:uppercase;letter-spacing:.35px}
+        .empty{text-align:center;color:#9aa1ad;padding:26px 0;font-style:italic}
+        .status{display:inline-block;padding:3px 10px;border-radius:999px;font-size:.76rem;font-weight:600;
+            white-space:nowrap}
+        .status--wait{background:#eef1f6;color:#4b5563}
+        .status--review{background:#fff4d6;color:#8a6100}
+        .status--ok{background:#e6f7e6;color:#1d6b1d}
+        .status--bad{background:#fde8e8;color:#a12626}
+        .row-actions{display:flex;flex-direction:column;gap:5px;align-items:flex-start}
+        .btn-confirm{margin-top:6px;box-shadow:0 0 0 3px rgba(46,91,255,.12)}
+        .banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#e6f7e6;
+            border:1px solid #b8e0b8;color:#1d6b1d;border-radius:10px;padding:11px 14px;
+            margin:0 0 16px;font-size:.9rem}
+        .banner[hidden]{display:none}
+        .banner__link{color:#1d6b1d;font-weight:600}
+        .banner__close{margin-left:auto;background:none;border:0;color:inherit;font-size:1.2rem;
+            line-height:1;cursor:pointer}
+        .row-link{color:#2e5bff;text-decoration:none;font-size:.83rem}
+        .row-link:hover{text-decoration:underline}
+        .nowrap{white-space:nowrap}
+        /* модалка */
+        .modal{position:fixed;inset:0;background:rgba(16,24,40,.45);display:none;align-items:center;
+            justify-content:center;z-index:100;padding:16px}
+        .modal.is-open{display:flex}
+        .modal__box{background:#fff;border-radius:14px;padding:22px 24px;max-width:460px;width:100%;
+            box-shadow:0 20px 50px rgba(16,24,40,.25)}
+        .modal__box h3{margin:0 0 6px;font-size:1.05rem}
+        .modal__actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+        /* настройки */
+        .map-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+        .map-row select{flex:1 1 200px;padding:8px 10px;font-size:.85rem}
+        .map-row select.stage{flex:0 0 130px}
+        .approver-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+        .approver-row select{flex:1 1 220px;padding:8px 10px;font-size:.86rem}
+        .approver-row select.stage{flex:0 0 140px}
+        .approver-remove{background:#fde8e8;color:#a12626;border:0;width:30px;height:30px;border-radius:8px;
+            cursor:pointer;font-size:1rem}
+        .map-arrow{color:#8b93a1}
+        .map-remove{background:#fde8e8;color:#a12626;border:0;width:30px;height:30px;border-radius:8px;
+            cursor:pointer;font-size:1rem}
+        .kv{display:grid;grid-template-columns:180px 1fr;gap:6px 14px;font-size:.86rem}
+        .kv dt{color:#6b7280}
+        .kv dd{margin:0}
+        .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#111827;color:#fff;
+            padding:10px 18px;border-radius:10px;font-size:.86rem;z-index:200;display:none;max-width:90vw}
+        .toast.is-open{display:block}
+        .foot{color:#8b93a1;font-size:.76rem;text-align:center;padding:4px 0 14px}
+    </style>
+</head>
+<body>
+<div class="wrap">
+
+    <div class="topbar">
+        <div>
+            <h1>Согласование договоров</h1>
+            <div class="muted small">Договор проходит обсуждение в задаче, затем скан и проверка</div>
+        </div>
+        <div class="user">
+            <div class="avatar"><?= b24_h($initials !== '' ? $initials : 'B24') ?></div>
+            <div>
+                <div class="user__name"><?= b24_h($selfName) ?><?= $isAdmin ? ' · админ' : '' ?></div>
+                <div class="muted small"><?= b24_h($domain) ?></div>
+            </div>
+        </div>
+    </div>
+
+    <div class="tabs">
+        <button type="button" class="tab is-active" data-tab="new">Новое согласование</button>
+        <button type="button" class="tab" data-tab="contracts">
+            Договоры
+            <?php if ($pendingApprovals > 0): ?>
+                <span class="count" id="pendingBadge"><?= (int)$pendingApprovals ?></span>
+            <?php else: ?>
+                <span class="count" id="pendingBadge" hidden>0</span>
+            <?php endif; ?>
+        </button>
+        <?php if ($isAdmin): ?>
+            <button type="button" class="tab" data-tab="settings">Настройки</button>
+        <?php endif; ?>
+    </div>
+
+    <!-- ================= Новое согласование ================= -->
+    <div class="panel is-active" id="panel-new">
+        <div class="card">
+            <h2>Запустить согласование</h2>
+
+            <div class="field">
+                <label for="company">Название компании *</label>
+                <div class="company-row">
+                    <div class="combo">
+                        <input type="text" id="company" placeholder="Выберите компанию из списка" autocomplete="off">
+                        <div class="combo__list" id="companyList"></div>
+                    </div>
+                    <label class="checkbox" title="Компании нет в списке — введите название вручную">
+                        <input type="checkbox" id="noCompany"> Нет в списке
+                    </label>
+                </div>
+                <div class="help">
+                    Нажмите на поле — откроется полный список компаний. Если компании нет в списке,
+                    отметьте «Нет в списке» и введите название вручную.
+                    <?php if ($companySource === 'manual'): ?>
+                        Список компаний не подключён — доступен ручной ввод.
+                    <?php endif; ?>
+                </div>
+            </div>
+
+            <div class="field">
+                <label for="documentType">Тип документа *</label>
+                <select id="documentType">
+                    <option value="">— выберите —</option>
+                    <?php foreach ((array)B24_DOCUMENT_TYPES as $typeKey => $typeLabel): ?>
+                        <option value="<?= b24_h($typeKey) ?>"><?= b24_h($typeLabel) ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+
+            <div class="field">
+                <div class="field-head">
+                    <label for="taskTitle">Название задачи</label>
+                    <label class="checkbox" title="Поставьте галочку, чтобы переименовать задачу">
+                        <input type="checkbox" id="editTaskTitle"> изменить название задачи
+                    </label>
+                </div>
+                <input type="text" id="taskTitle" readonly>
+                <div class="help">Так задача будет называться в Битрикс24. Без галочки название собирается автоматически.</div>
+            </div>
+
+            <div class="field">
+                <label for="description">Описание задачи *</label>
+                <textarea id="description" maxlength="5000"
+                          placeholder="Что нужно проверить в договоре: условия, сроки, штрафы, порядок оплаты…"></textarea>
+            </div>
+
+            <div class="field">
+                <div class="field-head"><label>Исполнители *</label></div>
+                <?= b24_people_picker('executors', $users, $executorPreselect, [
+                    'firstRole'   => 'ответственный',
+                    'placeholder' => 'Выберите исполнителя',
+                ]) ?>
+                <div class="people__hint">Первый выбранный становится ответственным, остальные — соисполнителями.</div>
+            </div>
+
+            <div class="field">
+                <div class="field-head">
+                    <label>Наблюдатели</label>
+                    <label class="checkbox" title="Поставьте галочку, чтобы изменить список наблюдателей">
+                        <input type="checkbox" id="editAuditors"> изменить наблюдателей
+                    </label>
+                </div>
+                <?= b24_people_picker('auditors', $users, $auditorPreselect, [
+                    'locked'      => true,
+                    'placeholder' => 'Наблюдатели по умолчанию',
+                ]) ?>
+                <div class="people__hint">
+                    По умолчанию подставляются наблюдатели из настроек. Чтобы поменять список,
+                    поставьте галочку «изменить наблюдателей».
+                </div>
+            </div>
+
+            <div class="row2">
+                <div class="field">
+                    <label for="deadline">Крайний срок</label>
+                    <div class="date-row">
+                        <input type="date" id="deadline" value="<?= b24_h($defaultDeadlineDate) ?>">
+                        <input type="time" id="deadlineTime" value="<?= b24_h($defaultDeadlineTime) ?>">
+                    </div>
+                    <label class="checkbox" style="margin-top:8px">
+                        <input type="checkbox" id="allowChangeDeadline" checked> разрешать менять срок исполнения
+                    </label>
+                </div>
+                <div class="field">
+                    <label>Срочность</label>
+                    <label class="checkbox">
+                        <input type="checkbox" id="urgentTask"> срочная задача
+                    </label>
+                    <div class="help">Без галочки — стандартная срочность Битрикс24.</div>
+                </div>
+            </div>
+
+            <button type="button" class="btn" id="createBtn">Создать задачу и согласование</button>
+            <div id="createMsg" class="msg"></div>
+        </div>
+    </div>
+
+    <!-- ================= Договоры ================= -->
+    <div class="panel" id="panel-contracts">
+        <div class="banner" id="sentBanner" hidden>
+            <span>Отправлено на согласование</span>
+            <a class="banner__link" id="sentBannerLink" href="#" target="_blank" rel="noopener">открыть задачу</a>
+            <button type="button" class="banner__close" id="sentBannerClose" title="Скрыть">×</button>
+        </div>
+        <div class="card">
+            <div class="table-tools">
+                <div class="filters">
+                    <?php if ($viewAll): ?>
+                        <button type="button" class="filter" data-filter="all">Все</button>
+                        <button type="button" class="filter is-active" data-filter="active">В работе</button>
+                        <button type="button" class="filter" data-filter="review">На проверке</button>
+                        <button type="button" class="filter" data-filter="done">Согласовано</button>
+                    <?php else: ?>
+                        <button type="button" class="filter" data-filter="mine-all">Мои все</button>
+                        <button type="button" class="filter is-active" data-filter="mine-active">Мои в работе</button>
+                        <button type="button" class="filter" data-filter="mine-done">Мои согласованы</button>
+                    <?php endif; ?>
+                </div>
+            </div>
+
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Компания</th>
+                        <th>Инициатор</th>
+                        <th>Исполнитель</th>
+                        <th>Наблюдатели</th>
+                        <th>Создан</th>
+                        <th>Статус</th>
+                        <th>Задача</th>
+                        <th>Действия</th>
+                    </tr>
+                    </thead>
+                    <tbody id="contractsBody"><?= $rowsHtml ?></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= Настройки ================= -->
+    <?php if ($isAdmin): ?>
+        <div class="panel" id="panel-settings">
+            <div class="card">
+                <h2>Доступ ко всем договорам</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Кто, кроме администраторов, видит все вкладки договоров. Остальные сотрудники
+                    видят только свои договоры: «Мои все», «Мои в работе», «Мои согласованы».
+                </p>
+                <?= b24_people_picker('view-all', $users, $viewAllPreselect, [
+                    'placeholder' => 'Только администраторы',
+                ]) ?>
+            </div>
+
+            <div class="card">
+                <h2>Наблюдатели по умолчанию</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Этот список подставляется в новое согласование. Менять его может только администратор.
+                </p>
+                <?= b24_people_picker('default-auditors', $users, $auditorPreselect, [
+                    'placeholder' => 'Выберите наблюдателей',
+                ]) ?>
+            </div>
+
+            <div class="card">
+                <h2>Проверяющие по умолчанию</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Кто подтверждает «Всё верно», если для сотрудника не назначен персональный проверяющий.
+                    Можно указать несколько проверяющих и стадии 1–3.
+                </p>
+                <div id="defaultApproverRows">
+                    <?php foreach ((array)$settings['default_approvers'] as $defaultRow): ?>
+                        <div class="approver-row default-approver-row">
+                            <select data-default-approver-id><?= b24_select_users($users, (int)$defaultRow['id']) ?></select>
+                            <select class="stage" data-default-approver-stage>
+                                <?php for ($stage = 1; $stage <= 3; $stage++): ?>
+                                    <option value="<?= $stage ?>"<?= (int)$defaultRow['stage'] === $stage ? ' selected' : '' ?>>
+                                        Стадия <?= $stage ?>
+                                    </option>
+                                <?php endfor; ?>
+                            </select>
+                            <button type="button" class="approver-remove" data-default-approver-remove title="Удалить">×</button>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+                <button type="button" class="btn-ghost" id="addDefaultApprover" style="margin-top:4px">+ Добавить проверяющего</button>
+                <template id="defaultApproverTemplate">
+                    <div class="approver-row default-approver-row">
+                        <select data-default-approver-id><?= b24_select_users($users, 0, true) ?></select>
+                        <select class="stage" data-default-approver-stage>
+                            <option value="1">Стадия 1</option>
+                            <option value="2">Стадия 2</option>
+                            <option value="3">Стадия 3</option>
+                        </select>
+                        <button type="button" class="approver-remove" data-default-approver-remove title="Удалить">×</button>
+                    </div>
+                </template>
+            </div>
+
+            <div class="card">
+                <h2>Проверяющий для сотрудника</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Можно назначить несколько проверяющих со стадиями для одного инициатора.
+                    Например: Иван → Олег (стадия 1) → Анна (стадия 2). Это приоритетнее
+                    списка по умолчанию.
+                </p>
+                <div id="mapRows"><?= $mapRows ?></div>
+                <button type="button" class="btn-ghost" id="addMapRow" style="margin-top:6px">+ Добавить</button>
+                <template id="mapTemplate">
+                    <div class="map-row">
+                        <select data-map-initiator><?= b24_select_users($users, 0, true) ?></select>
+                        <span class="map-arrow">→</span>
+                        <select data-map-approver><?= b24_select_users($users, 0, true) ?></select>
+                        <select class="stage" data-map-stage>
+                            <option value="1">Стадия 1</option>
+                            <option value="2">Стадия 2</option>
+                            <option value="3">Стадия 3</option>
+                        </select>
+                        <button type="button" class="map-remove" data-map-remove title="Удалить">×</button>
+                    </div>
+                </template>
+            </div>
+
+            <div class="card">
+                <h2>Подключение к Битрикс24</h2>
+                <dl class="kv">
+                    <dt>Администраторы</dt>
+                    <dd><?= b24_h(implode(', ', b24_ids(B24_ADMIN_IDS))) ?></dd>
+                    <dt>Источник компаний</dt>
+                    <dd>
+                        <?= b24_h([
+                            'crm'    => 'CRM → Компании',
+                            'lists'  => 'Список Битрикс24 #' . (int)B24_COMPANIES_IBLOCK_ID,
+                            'manual' => 'Ручной ввод',
+                        ][$companySource] ?? $companySource) ?>
+                    </dd>
+                    <dt>Реестр договоров</dt>
+                    <dd>
+                        <?php if (b24_registry_enabled()): ?>
+                            список #<?= (int)B24_REGISTRY_IBLOCK_ID ?>
+                            <?php if (b24_registry_url($domain) !== ''): ?>
+                                · <a class="link" href="<?= b24_h(b24_registry_url($domain)) ?>" target="_blank" rel="noopener">открыть</a>
+                            <?php endif; ?>
+                        <?php else: ?>
+                            не настроен (B24_REGISTRY_IBLOCK_ID = 0) — договоры хранятся только в приложении
+                        <?php endif; ?>
+                    </dd>
+                    <dt>Скан договора</dt>
+                    <dd>до <?= (int)B24_SCAN_MAX_MB ?> МБ, загружается на Диск и прикрепляется к задаче</dd>
+                </dl>
+
+                <div style="margin-top:14px">
+                    <button type="button" class="btn-ghost" id="setupRegistry">Создать / проверить реестр</button>
+                    <div id="registryMsg" class="msg"></div>
+                </div>
+
+                <div style="margin-top:14px">
+                    <button type="button" class="btn" id="saveSettings">Сохранить настройки</button>
+                    <div id="settingsMsg" class="msg"></div>
+                </div>
+            </div>
+        </div>
+    <?php endif; ?>
+
+    <div class="foot">
+        Портал <?= b24_h($domain) ?> · вы <?= b24_h($selfName) ?> (ID <?= $me ?>) ·
+        токен до <span id="tokenExp" data-ts="<?= $expiresAt ?>">—</span>
+        <?php if (!$isAdmin): ?>
+            · настройки доступны администраторам приложения
+        <?php endif; ?>
+        · версия <?= b24_h(B24_APP_VERSION) ?>
+        · <a href="diagnose.php" target="_blank" rel="noopener">диагностика</a>
+    </div>
+</div>
+
+<div class="modal" id="scanModal">
+    <div class="modal__box">
+        <h3>Приложить скан договора</h3>
+        <p class="muted small" style="margin:0 0 12px">
+            PDF, JPG или PNG до <?= (int)B24_SCAN_MAX_MB ?> МБ. Файл прикрепится к задаче,
+            после этого договор уйдёт проверяющему.
+        </p>
+        <input type="file" id="scanFile" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png">
+        <div class="modal__actions">
+            <button type="button" class="btn-small btn-ghost" id="scanCancel">Отмена</button>
+            <button type="button" class="btn-small" id="scanSubmit">Отправить на проверку</button>
+        </div>
+        <div id="scanMsg" class="msg"></div>
+    </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+    'use strict';
+
+    var APP = {
+        pageToken: <?= json_encode($pageToken, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
+        isAdmin: <?= $isAdmin ? 'true' : 'false' ?>,
+        viewAll: <?= $viewAll ? 'true' : 'false' ?>,
+        me: <?= (int)$me ?>,
+        titleTemplate: <?= json_encode(B24_TASK_TITLE_TEMPLATE, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        documentTypes: <?= json_encode(B24_DOCUMENT_TYPES, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        initiatorName: <?= json_encode($selfName, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        companySource: <?= json_encode($companySource, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>
+    };
+
+    var toastTimer = null;
+    var confirmId = null;
+
+    function esc(value) {
+        return String(value === null || value === undefined ? '' : value)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function pad(n) {
+        return n < 10 ? '0' + n : String(n);
+    }
+
+    function toast(text, isError) {
+        var el = document.getElementById('toast');
+        el.textContent = text;
+        el.style.background = isError ? '#a12626' : '#111827';
+        el.classList.add('is-open');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+            el.classList.remove('is-open');
+        }, 4000);
+    }
+
+    function showMsg(id, text, kind) {
+        var el = document.getElementById(id);
+        el.className = 'msg ' + (kind || 'ok');
+        el.textContent = text;
+        el.style.display = 'block';
+    }
+
+    function hideMsg(id) {
+        var el = document.getElementById(id);
+        el.style.display = 'none';
+        el.textContent = '';
+    }
+
+    function isoDeadline(dateValue, timeValue) {
+        var parts = dateValue.split('-');
+        if (parts.length !== 3) {
+            return '';
+        }
+        var time = String(timeValue || '16:50').split(':');
+        var hours = Number(time[0]);
+        var minutes = Number(time[1]);
+        if (isNaN(hours)) {
+            hours = 16;
+        }
+        if (isNaN(minutes)) {
+            minutes = 50;
+        }
+        var date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), hours, minutes, 0);
+        var offset = -date.getTimezoneOffset();
+        var sign = offset >= 0 ? '+' : '-';
+        var abs = Math.abs(offset);
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+            + 'T' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+            + sign + pad(Math.floor(abs / 60)) + ':' + pad(abs % 60);
+    }
+
+    function isoDeadlineShift(dateValue) {
+        // Переносит дату с субботы/воскресенья на понедельник.
+        var parts = dateValue.split('-');
+        if (parts.length !== 3) {
+            return dateValue;
+        }
+        var date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+        while (date.getDay() === 0 || date.getDay() === 6) {
+            date.setDate(date.getDate() + 1);
+        }
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+    }
+
+    function openTask(path, link) {
+        if (window.BX24 && typeof window.BX24.openPath === 'function' && path) {
+            try {
+                window.BX24.openPath(path);
+                return;
+            } catch (e) { /* откроем ссылкой */ }
+        }
+        if (link) {
+            window.open(link, '_blank');
+        }
+    }
+
+    document.addEventListener('click', function (event) {
+        var link = event.target.closest ? event.target.closest('a[data-task-path]') : null;
+        if (!link) {
+            return;
+        }
+        event.preventDefault();
+        openTask(link.getAttribute('data-task-path'), link.getAttribute('href'));
+    });
+
+    /* ---------------- вкладки ---------------- */
+
+    var tabs = document.querySelectorAll('.tab');
+    var panels = document.querySelectorAll('.panel');
+
+    function activateTab(name) {
+        tabs.forEach(function (tab) {
+            tab.classList.toggle('is-active', tab.getAttribute('data-tab') === name);
+        });
+        panels.forEach(function (panel) {
+            panel.classList.toggle('is-active', panel.id === 'panel-' + name);
+        });
+    }
+
+    tabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+            activateTab(tab.getAttribute('data-tab'));
+        });
+    });
+
+    /* ---------------- выбор сотрудников ---------------- */
+
+    function createPeople(root) {
+        var config = {};
+        try {
+            config = JSON.parse(root.getAttribute('data-people') || '{}');
+        } catch (e) { config = {}; }
+
+        var control = root.querySelector('[data-control]');
+        var chips = root.querySelector('[data-chips]');
+        var placeholder = root.querySelector('[data-placeholder]');
+        var dropdown = root.querySelector('[data-dropdown]');
+        var search = root.querySelector('[data-search]');
+        var list = root.querySelector('[data-list]');
+        var done = root.querySelector('[data-done]');
+        var items = Array.prototype.slice.call(list.querySelectorAll('.people__item'));
+        var selected = [];
+        var selectedIds = {};
+        var locked = !!config.locked;
+        var defaults = (config.preselect || []).slice();
+
+        function isOpen() {
+            return root.classList.contains('is-open');
+        }
+
+        function open() {
+            if (locked) {
+                return;
+            }
+            root.classList.add('is-open');
+            filter('');
+            if (search) {
+                search.value = '';
+                setTimeout(function () { search.focus(); }, 0);
+            }
+        }
+
+        function close() {
+            root.classList.remove('is-open');
+        }
+
+        function toggle() {
+            if (isOpen()) {
+                close();
+            } else {
+                open();
+            }
+        }
+
+        function byId(id) {
+            for (var i = 0; i < items.length; i++) {
+                if (items[i].getAttribute('data-id') === String(id)) {
+                    return {
+                        id: String(id),
+                        name: items[i].getAttribute('data-name')
+                    };
+                }
+            }
+            return {id: String(id), name: 'Сотрудник №' + id};
+        }
+
+        function add(id, name) {
+            id = String(id);
+            if (selectedIds[id]) {
+                return;
+            }
+            selectedIds[id] = true;
+            selected.push({id: id, name: name || byId(id).name});
+            render();
+        }
+
+        function remove(id) {
+            id = String(id);
+            delete selectedIds[id];
+            selected = selected.filter(function (person) {
+                return person.id !== id;
+            });
+            render();
+        }
+
+        function moveFirst(id) {
+            id = String(id);
+            var item = null;
+            selected = selected.filter(function (person) {
+                if (person.id === id) {
+                    item = person;
+                    return false;
+                }
+                return true;
+            });
+            if (item) {
+                selected.unshift(item);
+            }
+            render();
+        }
+
+        function render() {
+            chips.innerHTML = '';
+
+            selected.forEach(function (person, index) {
+                var chip = document.createElement('span');
+                chip.className = 'chip' + (index === 0 && config.firstRole ? ' chip--first' : '');
+                chip.setAttribute('data-chip-id', person.id);
+
+                var name = document.createElement('span');
+                name.className = 'chip__name';
+                name.textContent = person.name;
+                chip.appendChild(name);
+
+                if (!locked) {
+                    if (index === 0 && config.firstRole) {
+                        var role = document.createElement('span');
+                        role.className = 'chip__role';
+                        role.textContent = config.firstRole;
+                        chip.appendChild(role);
+                    } else if (index > 0 && config.firstRole) {
+                        var star = document.createElement('button');
+                        star.type = 'button';
+                        star.title = 'Сделать ответственным';
+                        star.textContent = '↑';
+                        star.addEventListener('click', function (event) {
+                            event.stopPropagation();
+                            moveFirst(person.id);
+                        });
+                        chip.appendChild(star);
+                    }
+
+                    var removeBtn = document.createElement('button');
+                    removeBtn.type = 'button';
+                    removeBtn.title = 'Убрать';
+                    removeBtn.textContent = '×';
+                    removeBtn.addEventListener('click', function (event) {
+                        event.stopPropagation();
+                        remove(person.id);
+                    });
+                    chip.appendChild(removeBtn);
+                }
+
+                chips.appendChild(chip);
+            });
+
+            if (placeholder) {
+                placeholder.style.display = selected.length ? 'none' : '';
+            }
+
+            items.forEach(function (item) {
+                var checkbox = item.querySelector('input[type=checkbox]');
+                checkbox.checked = !!selectedIds[item.getAttribute('data-id')];
+            });
+
+            root.dispatchEvent(new CustomEvent('people-change', {detail: getIds()}));
+        }
+
+        function getIds() {
+            return selected.map(function (person) {
+                return person.id;
+            });
+        }
+
+        function filter(value) {
+            var needle = value.trim().toLowerCase();
+            items.forEach(function (item) {
+                var name = item.getAttribute('data-name').toLowerCase();
+                item.style.display = needle === '' || name.indexOf(needle) !== -1 ? '' : 'none';
+            });
+        }
+
+        function setLocked(value) {
+            locked = !!value;
+            root.classList.toggle('is-locked', locked);
+            control.setAttribute('aria-disabled', locked ? 'true' : 'false');
+            if (locked) {
+                close();
+            }
+            render();
+        }
+
+        function reset() {
+            selected = [];
+            selectedIds = {};
+            defaults.forEach(function (person) {
+                var id = String(person.id);
+                if (!selectedIds[id]) {
+                    selectedIds[id] = true;
+                    selected.push({id: id, name: person.name || byId(id).name});
+                }
+            });
+            render();
+        }
+
+        items.forEach(function (item) {
+            var checkbox = item.querySelector('input[type=checkbox]');
+            checkbox.addEventListener('change', function () {
+                if (locked) {
+                    checkbox.checked = !checkbox.checked;
+                    return;
+                }
+                if (checkbox.checked) {
+                    add(item.getAttribute('data-id'), item.getAttribute('data-name'));
+                } else {
+                    remove(item.getAttribute('data-id'));
+                }
+            });
+        });
+
+        control.addEventListener('click', function (event) {
+            if (locked) {
+                return;
+            }
+            if (event.target.closest && event.target.closest('.chip')) {
+                return;
+            }
+            toggle();
+        });
+
+        control.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                toggle();
+            }
+            if (event.key === 'Escape') {
+                close();
+            }
+        });
+
+        document.addEventListener('click', function (event) {
+            if (!root.contains(event.target)) {
+                close();
+            }
+        });
+
+        document.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape') {
+                close();
+            }
+        });
+
+        if (done) {
+            done.addEventListener('click', function (event) {
+                event.stopPropagation();
+                close();
+            });
+        }
+
+        if (search) {
+            search.addEventListener('input', function () {
+                filter(search.value);
+            });
+        }
+
+        setLocked(locked);
+        reset();
+
+        return {
+            getIds: getIds,
+            refresh: render,
+            setLocked: setLocked,
+            reset: reset,
+            open: open,
+            isLocked: function () { return locked; }
+        };
+    }
+
+    var pickers = {};
+    document.querySelectorAll('.people').forEach(function (root) {
+        var config = {};
+        try {
+            config = JSON.parse(root.getAttribute('data-people') || '{}');
+        } catch (e) { config = {}; }
+        pickers[config.name || 'default'] = createPeople(root);
+    });
+
+    // Наблюдатели по умолчанию заблокированы: чтобы изменить список,
+    // нужно поставить галочку «изменить наблюдателей».
+    var editAuditors = document.getElementById('editAuditors');
+    if (editAuditors && pickers.auditors) {
+        editAuditors.addEventListener('change', function () {
+            if (editAuditors.checked) {
+                pickers.auditors.setLocked(false);
+                pickers.auditors.open();
+            } else {
+                pickers.auditors.setLocked(true);
+                pickers.auditors.reset();
+            }
+        });
+    }
+
+    /* ---------------- проверяющие по умолчанию (админка) ---------------- */
+
+    var defaultApproverRows = document.getElementById('defaultApproverRows');
+    var addDefaultApprover = document.getElementById('addDefaultApprover');
+
+    if (addDefaultApprover && defaultApproverRows) {
+        addDefaultApprover.addEventListener('click', function () {
+            var template = document.getElementById('defaultApproverTemplate');
+            defaultApproverRows.appendChild(template.content.cloneNode(true));
+        });
+    }
+
+    document.addEventListener('click', function (event) {
+        var remove = event.target.closest ? event.target.closest('[data-default-approver-remove]') : null;
+        if (remove && remove.parentNode) {
+            remove.parentNode.parentNode.removeChild(remove.parentNode);
+        }
+    });
+
+    /* ---------------- компании ---------------- */
+
+    var companyInput = document.getElementById('company');
+    var companyList = document.getElementById('companyList');
+    var noCompany = document.getElementById('noCompany');
+    var companyId = 0;
+    var companyTimer = null;
+
+    function closeCompanyList() {
+        companyList.classList.remove('is-open');
+        companyList.innerHTML = '';
+    }
+
+    function renderCompanies(items) {
+        companyList.innerHTML = '';
+        if (!items || !items.length) {
+            var empty = document.createElement('div');
+            empty.className = 'combo__empty';
+            empty.textContent = 'Ничего не найдено — можно ввести название вручную.';
+            companyList.appendChild(empty);
+        } else {
+            items.forEach(function (item) {
+                var row = document.createElement('div');
+                row.className = 'combo__item';
+                row.textContent = item.title;
+                row.addEventListener('click', function () {
+                    companyInput.value = item.title;
+                    companyId = Number(item.id) || 0;
+                    closeCompanyList();
+                    updateTaskTitle();
+                });
+                companyList.appendChild(row);
+            });
+        }
+        companyList.classList.add('is-open');
+    }
+
+    var companyLoading = false;
+
+    function fetchCompanies(query) {
+        if (APP.companySource === 'manual' || noCompany.checked || companyLoading) {
+            if (APP.companySource === 'manual' || noCompany.checked) {
+                closeCompanyList();
+            }
+            return;
+        }
+        companyLoading = true;
+
+        var body = new FormData();
+        body.append('action', 'companies');
+        body.append('page_token', APP.pageToken);
+        body.append('q', query);
+
+        fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
+            .then(function (response) { return response.text(); })
+            .then(function (text) {
+                try {
+                    var data = JSON.parse(text);
+                    renderCompanies(data.items || []);
+                } catch (e) { closeCompanyList(); }
+            })
+            .catch(function () { closeCompanyList(); })
+            .finally(function () { companyLoading = false; });
+    }
+
+    function searchCompanies() {
+        fetchCompanies(companyInput.value.trim());
+    }
+
+    if (companyInput) {
+        companyInput.addEventListener('input', function () {
+            companyId = 0;
+            clearTimeout(companyTimer);
+            companyTimer = setTimeout(searchCompanies, 250);
+        });
+        companyInput.addEventListener('focus', function () {
+            if (noCompany.checked || APP.companySource === 'manual') {
+                return;
+            }
+            if (!companyList.classList.contains('is-open')) {
+                fetchCompanies('');
+            }
+        });
+        companyInput.addEventListener('click', function () {
+            if (noCompany.checked || APP.companySource === 'manual') {
+                return;
+            }
+            if (!companyList.classList.contains('is-open')) {
+                fetchCompanies('');
+            }
+        });
+        companyInput.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape') {
+                closeCompanyList();
+            }
+        });
+        document.addEventListener('click', function (event) {
+            if (!companyInput.contains(event.target) && !companyList.contains(event.target)) {
+                closeCompanyList();
+            }
+        });
+    }
+
+    if (noCompany) {
+        noCompany.addEventListener('change', function () {
+            companyId = 0;
+            closeCompanyList();
+
+            if (noCompany.checked) {
+                // Не блокируем поле: компанию можно ввести вручную,
+                // а пустое значение = «действительно нет компании».
+                companyInput.disabled = false;
+                companyInput.placeholder = 'Введите название компании';
+                companyInput.focus();
+            } else {
+                companyInput.placeholder = 'Выберите компанию из списка';
+            }
+            updateTaskTitle();
+        });
+    }
+
+    /* ---------------- название задачи ---------------- */
+
+    var taskTitleInput = document.getElementById('taskTitle');
+    var editTaskTitle = document.getElementById('editTaskTitle');
+    var documentTypeSelect = document.getElementById('documentType');
+
+    function buildTaskTitle() {
+        var typeKey = documentTypeSelect ? documentTypeSelect.value : '';
+        if (!typeKey) {
+            return '';
+        }
+        var typeLabel = (APP.documentTypes && APP.documentTypes[typeKey]) || '';
+        var company = companyInput ? companyInput.value.trim() : '';
+        if (typeLabel === '' || company === '') {
+            return '';
+        }
+        var now = new Date();
+        var dateText = pad(now.getDate()) + '.' + pad(now.getMonth() + 1) + '.' + now.getFullYear();
+
+        return String(APP.titleTemplate || '{type} — {company}')
+            .replace(/\{type\}/g, typeLabel)
+            .replace(/\{company\}/g, company)
+            .replace(/\{initiator\}/g, APP.initiatorName || '')
+            .replace(/\{date\}/g, dateText);
+    }
+
+    function updateTaskTitle() {
+        if (!taskTitleInput || (editTaskTitle && editTaskTitle.checked)) {
+            return;
+        }
+        var title = buildTaskTitle();
+        taskTitleInput.value = title;
+        taskTitleInput.placeholder = title === '' ? 'Заполните компанию и тип документа' : '';
+    }
+
+    if (editTaskTitle) {
+        editTaskTitle.addEventListener('change', function () {
+            taskTitleInput.readOnly = !editTaskTitle.checked;
+            if (editTaskTitle.checked) {
+                taskTitleInput.focus();
+                taskTitleInput.select();
+            } else {
+                updateTaskTitle();
+            }
+        });
+    }
+
+    if (documentTypeSelect) {
+        documentTypeSelect.addEventListener('change', updateTaskTitle);
+    }
+    if (companyInput) {
+        companyInput.addEventListener('input', updateTaskTitle);
+    }
+
+    /* ---------------- создание ---------------- */
+
+    var createBtn = document.getElementById('createBtn');
+
+    if (createBtn) {
+        createBtn.addEventListener('click', function () {
+            hideMsg('createMsg');
+
+            var executors = pickers.executors ? pickers.executors.getIds() : [];
+            var auditors = pickers.auditors ? pickers.auditors.getIds() : [];
+            var company = companyInput.value.trim();
+            var documentType = document.getElementById('documentType').value;
+            var description = document.getElementById('description').value.trim();
+
+            if (company === '') {
+                showMsg('createMsg', 'Укажите название компании.', 'err');
+                return;
+            }
+            if (!documentType) {
+                showMsg('createMsg', 'Выберите тип документа.', 'err');
+                return;
+            }
+
+            var taskTitle = editTaskTitle && editTaskTitle.checked
+                ? taskTitleInput.value.trim()
+                : '';
+            if (editTaskTitle && editTaskTitle.checked && taskTitle === '') {
+                showMsg('createMsg', 'Укажите название задачи или снимите галочку.', 'err');
+                taskTitleInput.focus();
+                return;
+            }
+
+            if (description === '') {
+                showMsg('createMsg', 'Заполните описание задачи.', 'err');
+                document.getElementById('description').focus();
+                return;
+            }
+            if (!executors.length) {
+                showMsg('createMsg', 'Выберите исполнителя.', 'err');
+                return;
+            }
+
+            var body = new FormData();
+            body.append('action', 'create_contract');
+            body.append('page_token', APP.pageToken);
+            body.append('company', company);
+            body.append('company_id', companyId ? String(companyId) : '');
+            body.append('document_type', documentType);
+            body.append('task_title', taskTitle);
+            body.append('description', description);
+            body.append('executors', executors.join(','));
+            body.append('auditors', auditors.join(','));
+            body.append('deadline', document.getElementById('deadline').value);
+            body.append('deadline_time', document.getElementById('deadlineTime').value || '16:50');
+            body.append('deadline_iso', isoDeadline(
+                document.getElementById('deadline').value,
+                document.getElementById('deadlineTime').value
+            ));
+            body.append('allow_change_deadline', document.getElementById('allowChangeDeadline').checked ? '1' : '0');
+            body.append('urgent', document.getElementById('urgentTask').checked ? '1' : '0');
+
+            createBtn.disabled = true;
+            createBtn.textContent = 'Создаём…';
+
+            fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
+                .then(function (response) { return response.text(); })
+                .then(function (text) {
+                    var data;
+                    try {
+                        data = JSON.parse(text);
+                    } catch (e) {
+                        throw new Error('Сервер вернул не JSON. Включите B24_DEBUG и посмотрите storage/logs/app.log.');
+                    }
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+
+                    var contract = data.contract || {};
+                    showMsg('createMsg', 'Согласование создано, задача №' + contract.task_id
+                        + '. Ссылка: ' + (contract.task_link || ''), 'ok');
+
+                    companyInput.value = '';
+                    companyId = 0;
+                    noCompany.checked = false;
+                    companyInput.disabled = false;
+                    companyInput.placeholder = 'Выберите компанию из списка';
+                    document.getElementById('documentType').value = '';
+                    if (editTaskTitle) {
+                        editTaskTitle.checked = false;
+                        taskTitleInput.readOnly = true;
+                    }
+                    updateTaskTitle();
+                    document.getElementById('description').value = '';
+                    document.getElementById('urgentTask').checked = false;
+                    if (pickers.executors) {
+                        pickers.executors.reset();
+                    }
+                    if (pickers.auditors) {
+                        if (editAuditors) {
+                            editAuditors.checked = false;
+                        }
+                        pickers.auditors.setLocked(true);
+                        pickers.auditors.reset();
+                    }
+
+                    showSentBanner(contract);
+                    activateTab('contracts');
+                    setFilter(APP.viewAll ? 'active' : 'mine-active');
+                    refreshContracts().then(function () {
+                        toast('Отправлено на согласование');
+                    });
+                })
+                .catch(function (error) {
+                    showMsg('createMsg', 'Ошибка: ' + error.message, 'err');
+                })
+                .finally(function () {
+                    createBtn.disabled = false;
+                    createBtn.textContent = 'Создать задачу и согласование';
+                });
+        });
+    }
+
+    /* ---------------- таблица договоров ---------------- */
+
+    var contractsBody = document.getElementById('contractsBody');
+    var currentFilter = <?= $viewAll ? "'active'" : "'mine-active'" ?>;
+
+    function setFilter(name) {
+        currentFilter = name;
+        document.querySelectorAll('.filter').forEach(function (button) {
+            button.classList.toggle('is-active', button.getAttribute('data-filter') === name);
+        });
+        applyFilter();
+    }
+
+    var sentBanner = document.getElementById('sentBanner');
+    var sentBannerLink = document.getElementById('sentBannerLink');
+    var sentBannerClose = document.getElementById('sentBannerClose');
+
+    if (sentBannerClose) {
+        sentBannerClose.addEventListener('click', function () {
+            if (sentBanner) {
+                sentBanner.hidden = true;
+            }
+        });
+    }
+
+    function showSentBanner(contract) {
+        if (!sentBanner) {
+            return;
+        }
+        if (sentBannerLink) {
+            sentBannerLink.href = contract.task_link || '#';
+            sentBannerLink.textContent = contract.task_id
+                ? 'задача №' + contract.task_id
+                : 'открыть задачу';
+        }
+        sentBanner.hidden = false;
+    }
+
+    function applyFilter() {
+        if (!contractsBody) {
+            return;
+        }
+        var rows = contractsBody.querySelectorAll('tr[data-id]');
+        var visible = 0;
+
+        var mineOnly = currentFilter.indexOf('mine') === 0;
+        var baseFilter = mineOnly ? currentFilter.replace('mine-', '') : currentFilter;
+
+        rows.forEach(function (row) {
+            var status = row.getAttribute('data-status');
+            var mine = row.getAttribute('data-mine') === '1';
+            var show = true;
+
+            if (baseFilter === 'active') {
+                show = status !== 'approved';
+            } else if (baseFilter === 'review') {
+                show = status === 'on_review';
+            } else if (baseFilter === 'done') {
+                show = status === 'approved';
+            }
+
+            if (mineOnly && !mine) {
+                show = false;
+            }
+
+            row.style.display = show ? '' : 'none';
+            if (show) {
+                visible++;
+            }
+        });
+
+        var emptyRow = contractsBody.querySelector('.empty');
+        if (emptyRow) {
+            emptyRow.parentNode.style.display = visible ? 'none' : '';
+        }
+    }
+
+    document.querySelectorAll('.filter').forEach(function (button) {
+        button.addEventListener('click', function () {
+            setFilter(button.getAttribute('data-filter'));
+        });
+    });
+
+    function refreshContracts() {
+        var body = new FormData();
+        body.append('action', 'contracts');
+        body.append('page_token', APP.pageToken);
+
+        return fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
+            .then(function (response) { return response.text(); })
+            .then(function (text) {
+                var data;
+                try {
+                    data = JSON.parse(text);
+                } catch (e) { return; }
+
+                if (data.html !== undefined) {
+                    contractsBody.innerHTML = data.html;
+                }
+                var badge = document.getElementById('pendingBadge');
+                if (badge) {
+                    badge.textContent = data.pending || 0;
+                    badge.hidden = !data.pending;
+                }
+                applyFilter();
+            });
+    }
+
+    /* ---------------- подтверждение / возврат ---------------- */
+
+    document.addEventListener('click', function (event) {
+        var button = event.target.closest ? event.target.closest('[data-action]') : null;
+        if (!button) {
+            return;
+        }
+
+        var action = button.getAttribute('data-action');
+        var id = button.getAttribute('data-id');
+
+        if (action === 'confirm') {
+            confirmId = id;
+            document.getElementById('scanFile').value = '';
+            hideMsg('scanMsg');
+            document.getElementById('scanModal').classList.add('is-open');
+            return;
+        }
+
+        if (action === 'approve') {
+            if (!window.confirm('Подтвердить договор? Задача будет закрыта.')) {
+                return;
+            }
+            postAction('approve_contract', {contract_id: id})
+                .then(function (data) {
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+                    toast('Договор согласован');
+                    refreshContracts();
+                })
+                .catch(function (error) {
+                    toast(error.message, true);
+                });
+            return;
+        }
+
+        if (action === 'reject') {
+            var reason = window.prompt('Причина возврата (необязательно):', '');
+            if (reason === null) {
+                return;
+            }
+            postAction('reject_contract', {contract_id: id, reason: reason})
+                .then(function (data) {
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+                    toast('Договор возвращён на доработку');
+                    refreshContracts();
+                })
+                .catch(function (error) {
+                    toast(error.message, true);
+                });
+        }
+    });
+
+    function postAction(action, fields) {
+        var body = new FormData();
+        body.append('action', action);
+        body.append('page_token', APP.pageToken);
+        Object.keys(fields).forEach(function (key) {
+            body.append(key, fields[key]);
+        });
+
+        return fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
+            .then(function (response) { return response.text(); })
+            .then(function (text) {
+                try {
+                    return JSON.parse(text);
+                } catch (e) {
+                    throw new Error('Сервер вернул не JSON. Включите B24_DEBUG.');
+                }
+            });
+    }
+
+    /* ---------------- модалка скана ---------------- */
+
+    var scanModal = document.getElementById('scanModal');
+
+    document.getElementById('scanCancel').addEventListener('click', function () {
+        scanModal.classList.remove('is-open');
+    });
+
+    scanModal.addEventListener('click', function (event) {
+        if (event.target === scanModal) {
+            scanModal.classList.remove('is-open');
+        }
+    });
+
+    document.getElementById('scanSubmit').addEventListener('click', function () {
+        var fileInput = document.getElementById('scanFile');
+        if (!fileInput.files || !fileInput.files.length) {
+            showMsg('scanMsg', 'Выберите файл скана.', 'err');
+            return;
+        }
+        if (!confirmId) {
+            return;
+        }
+
+        var submit = document.getElementById('scanSubmit');
+        submit.disabled = true;
+        submit.textContent = 'Загружаем…';
+
+        var body = new FormData();
+        body.append('action', 'confirm_contract');
+        body.append('page_token', APP.pageToken);
+        body.append('contract_id', confirmId);
+        body.append('scan', fileInput.files[0]);
+
+        fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
+            .then(function (response) { return response.text(); })
+            .then(function (text) {
+                var data;
+                try {
+                    data = JSON.parse(text);
+                } catch (e) {
+                    throw new Error('Сервер вернул не JSON. Включите B24_DEBUG.');
+                }
+                if (data.error) {
+                    throw new Error(data.error);
+                }
+
+                scanModal.classList.remove('is-open');
+                if (data.warning) {
+                    toast(data.warning, true);
+                } else {
+                    toast('Скан приложен, договор у проверяющего');
+                }
+                refreshContracts();
+            })
+            .catch(function (error) {
+                showMsg('scanMsg', 'Ошибка: ' + error.message, 'err');
+            })
+            .finally(function () {
+                submit.disabled = false;
+                submit.textContent = 'Отправить на проверку';
+            });
+    });
+
+    /* ---------------- настройки ---------------- */
+
+    var setupRegistry = document.getElementById('setupRegistry');
+    if (setupRegistry) {
+        setupRegistry.addEventListener('click', function () {
+            hideMsg('registryMsg');
+            setupRegistry.disabled = true;
+            setupRegistry.textContent = 'Проверяем…';
+
+            postAction('setup_registry', {})
+                .then(function (data) {
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+                    showMsg('registryMsg', 'Реестр #' + data.iblock_id
+                        + (data.created ? ' создан' : ' найден')
+                        + '. Обновите приложение, чтобы обновить ссылку на реестр.', 'ok');
+                    toast('Реестр готов');
+                })
+                .catch(function (error) {
+                    showMsg('registryMsg', 'Ошибка: ' + error.message, 'err');
+                })
+                .finally(function () {
+                    setupRegistry.disabled = false;
+                    setupRegistry.textContent = 'Создать / проверить реестр';
+                });
+        });
+    }
+
+    var saveSettings = document.getElementById('saveSettings');
+    if (saveSettings) {
+        var addMapRow = document.getElementById('addMapRow');
+        if (addMapRow) {
+            addMapRow.addEventListener('click', function () {
+                var template = document.getElementById('mapTemplate');
+                document.getElementById('mapRows').appendChild(template.content.cloneNode(true));
+            });
+        }
+
+        document.addEventListener('click', function (event) {
+            var remove = event.target.closest ? event.target.closest('[data-map-remove]') : null;
+            if (remove) {
+                remove.parentNode.parentNode.removeChild(remove.parentNode);
+            }
+        });
+
+        saveSettings.addEventListener('click', function () {
+            hideMsg('settingsMsg');
+
+            var auditors = pickers['default-auditors'] ? pickers['default-auditors'].getIds() : [];
+            var viewAll = pickers['view-all'] ? pickers['view-all'].getIds() : [];
+
+            var defaultApprovers = [];
+            document.querySelectorAll('#defaultApproverRows .default-approver-row').forEach(function (row) {
+                var approverId = Number(row.querySelector('[data-default-approver-id]').value);
+                var stage = Number(row.querySelector('[data-default-approver-stage]').value);
+                if (approverId > 0) {
+                    defaultApprovers.push({id: approverId, stage: stage});
+                }
+            });
+
+            var maps = [];
+            document.querySelectorAll('#mapRows .map-row').forEach(function (row) {
+                var initiator = row.querySelector('[data-map-initiator]').value;
+                var mapped = row.querySelector('[data-map-approver]').value;
+                var stage = row.querySelector('[data-map-stage]').value;
+                if (initiator && mapped) {
+                    maps.push({initiator: initiator, approver: mapped, stage: stage});
+                }
+            });
+
+            var body = new FormData();
+            body.append('action', 'save_settings');
+            body.append('page_token', APP.pageToken);
+            body.append('auditors', auditors.join(','));
+            body.append('view_all', viewAll.join(','));
+            body.append('default_approvers', JSON.stringify(defaultApprovers));
+            body.append('maps', JSON.stringify(maps));
+
+            saveSettings.disabled = true;
+            saveSettings.textContent = 'Сохраняем…';
+
+            fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
+                .then(function (response) { return response.text(); })
+                .then(function (text) {
+                    var data;
+                    try {
+                        data = JSON.parse(text);
+                    } catch (e) {
+                        throw new Error('Сервер вернул не JSON.');
+                    }
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+                    showMsg('settingsMsg', 'Настройки сохранены.', 'ok');
+                })
+                .catch(function (error) {
+                    showMsg('settingsMsg', 'Ошибка: ' + error.message, 'err');
+                })
+                .finally(function () {
+                    saveSettings.disabled = false;
+                    saveSettings.textContent = 'Сохранить настройки';
+                });
+        });
+    }
+
+    /* ---------------- стартовые значения ---------------- */
+
+    (function () {
+        var deadline = document.getElementById('deadline');
+        var deadlineTime = document.getElementById('deadlineTime');
+        if (!deadline) {
+            return;
+        }
+
+        var date = new Date();
+        date.setDate(date.getDate() + 5);
+        while (date.getDay() === 0 || date.getDay() === 6) {
+            date.setDate(date.getDate() + 1);
+        }
+        deadline.value = date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
+
+        if (deadlineTime && !deadlineTime.value) {
+            deadlineTime.value = '16:50';
+        }
+
+        deadline.addEventListener('change', function () {
+            if (deadline.value) {
+                deadline.value = isoDeadlineShift(deadline.value);
+            }
+        });
+    })();
+
+    (function () {
+        var el = document.getElementById('tokenExp');
+        if (!el) {
+            return;
+        }
+        var ts = Number(el.getAttribute('data-ts'));
+        if (!ts) {
+            return;
+        }
+        el.textContent = new Date(ts * 1000).toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'});
+    })();
+
+    updateTaskTitle();
+    applyFilter();
+})();
+</script>
+</body>
+</html>

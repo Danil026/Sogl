@@ -1,0 +1,1470 @@
+<?php
+/**
+ * b24.php — общие функции приложения «Согласование договоров».
+ *
+ * Ключевая идея (и главное исправление по сравнению с прошлой версией):
+ * приложение с интерфейсом получает токены КАЖДЫЙ РАЗ, когда сотрудник
+ * открывает его во фрейме Битрикс24. Токены приходят в запросе открытия
+ * (AUTH_ID, REFRESH_ID, DOMAIN), выданы конкретному сотруднику и ограничены
+ * его правами. Поэтому:
+ *
+ *   - никакого общего auth.json «от имени установившего» больше нет;
+ *   - токены сохраняются отдельно для каждого сотрудника;
+ *   - REST-методы вызываются от имени того, кто открыл приложение.
+ *
+ * Именно поэтому приложение корректно работает у любого пользователя,
+ * а не только у администратора, который его установил.
+ */
+
+declare(strict_types=1);
+
+if (!defined('B24_APP')) {
+    http_response_code(403);
+    exit('Forbidden');
+}
+
+require_once __DIR__ . '/config.php';
+
+if (defined('B24_DEBUG') && B24_DEBUG) {
+    error_reporting(E_ALL);
+    ini_set('display_errors', '1');
+} else {
+    error_reporting(E_ALL & ~E_DEPRECATED);
+    ini_set('display_errors', '0');
+}
+
+if (!defined('B24_TOKEN_ENDPOINT')) {
+    define('B24_TOKEN_ENDPOINT', 'https://oauth.bitrix24.tech/oauth/token/');
+}
+if (!defined('B24_TOKEN_ENDPOINT_LEGACY')) {
+    define('B24_TOKEN_ENDPOINT_LEGACY', 'https://oauth.bitrix.info/oauth/token/');
+}
+if (!defined('B24_PAGE_TTL')) {
+    define('B24_PAGE_TTL', 172800); // 2 суток
+}
+
+/* ==================================================================
+ * Экранирование и вывод
+ * ================================================================== */
+
+function b24_h($value): string
+{
+    return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function b24_json(array $data, int $status = 200): void
+{
+    // Убираем всё, что могло попасть в буфер (предупреждения, случайный вывод),
+    // иначе AJAX получит невалидный JSON.
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
+function b24_clean($text): string
+{
+    $text = (string)$text;
+    $text = str_replace(['<br>', '<br/>', '<br />', '</p>', '</div>', '</li>'], ' ', $text);
+    $text = strip_tags($text);
+    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $text = preg_replace('~\s+~u', ' ', $text);
+    return trim((string)$text);
+}
+
+/* ==================================================================
+ * Хранилище
+ * ================================================================== */
+
+function b24_storage_dir(string $sub = ''): string
+{
+    $base = rtrim((string)B24_STORAGE_DIR, "/\\");
+    if ($base === '') {
+        $base = __DIR__ . '/storage';
+    }
+
+    if (!is_dir($base)) {
+        @mkdir($base, 0700, true);
+    }
+
+    $guard = $base . '/.htaccess';
+    if (is_dir($base) && !is_file($guard)) {
+        @file_put_contents(
+            $guard,
+            "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
+            . "<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n"
+        );
+    }
+
+    if ($sub === '') {
+        return $base;
+    }
+
+    $dir = $base . DIRECTORY_SEPARATOR . $sub;
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+    return $dir;
+}
+
+function b24_read_json(string $file): ?array
+{
+    if (!is_file($file)) {
+        return null;
+    }
+    $raw = @file_get_contents($file);
+    if (!is_string($raw) || trim($raw) === '') {
+        return null;
+    }
+    $data = json_decode($raw, true);
+    return is_array($data) ? $data : null;
+}
+
+function b24_write_json(string $file, array $data): bool
+{
+    $dir = dirname($file);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+    $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PRETTY_PRINT);
+    if ($json === false) {
+        return false;
+    }
+    $tmp = $file . '.tmp' . bin2hex(random_bytes(4));
+    if (@file_put_contents($tmp, $json, LOCK_EX) === false) {
+        @unlink($tmp);
+        return false;
+    }
+    @chmod($tmp, 0600);
+    if (!@rename($tmp, $file)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Чтение-изменение-запись JSON-файла под блокировкой.
+ * Защищает от гонки, когда один и тот же сотрудник открыл приложение
+ * в двух вкладках и обе обновляют токен.
+ */
+function b24_update_json(string $file, callable $mutator)
+{
+    $dir = dirname($file);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+
+    $fp = @fopen($file, 'c+');
+    if ($fp === false) {
+        b24_log('storage: не удалось открыть файл', ['file' => basename($file)]);
+        return null;
+    }
+    if (!flock($fp, LOCK_EX)) {
+        fclose($fp);
+        return null;
+    }
+
+    $raw = stream_get_contents($fp);
+    $data = [];
+    if (is_string($raw) && trim($raw) !== '') {
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            $data = $decoded;
+        }
+    }
+
+    $result = $mutator($data);
+
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite(
+        $fp,
+        (string)json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE)
+    );
+    fflush($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    @chmod($file, 0600);
+
+    return $result;
+}
+
+/* ==================================================================
+ * Логи
+ * ================================================================== */
+
+function b24_log(string $message, array $context = []): void
+{
+    $dir = b24_storage_dir('logs');
+    $file = $dir . '/app.log';
+
+    if (is_file($file) && @filesize($file) > 1048576) {
+        @rename($file, $file . '.1');
+    }
+
+    $line = date('c') . ' ' . (string)($_SERVER['REMOTE_ADDR'] ?? '-') . ' ' . $message;
+    if ($context) {
+        $line .= ' ' . json_encode($context, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+    }
+    @file_put_contents($file, $line . "\n", FILE_APPEND | LOCK_EX);
+}
+
+/* ==================================================================
+ * HTTP-клиент
+ * ================================================================== */
+
+/**
+ * @return array{ok:bool,status:int,json:?array,error:?string}
+ */
+function b24_http(string $url, ?array $jsonPayload = null, int $timeout = 30): array
+{
+    $ch = curl_init($url);
+    if ($ch === false) {
+        return ['ok' => false, 'status' => 0, 'json' => null, 'error' => 'cURL не инициализируется'];
+    }
+
+    $headers = ['Accept: application/json', 'Expect:'];
+    $options = [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT        => $timeout,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_USERAGENT      => 'B24ContractApp/2.0',
+        CURLOPT_ENCODING       => '',
+    ];
+
+    if ($jsonPayload !== null) {
+        $body = json_encode($jsonPayload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        if ($body === false) {
+            return ['ok' => false, 'status' => 0, 'json' => null, 'error' => 'Не удалось собрать JSON запроса'];
+        }
+        $headers[] = 'Content-Type: application/json; charset=utf-8';
+        $headers[] = 'Content-Length: ' . strlen($body);
+        $options[CURLOPT_POST] = true;
+        $options[CURLOPT_POSTFIELDS] = $body;
+    }
+
+    $options[CURLOPT_HTTPHEADER] = $headers;
+    curl_setopt_array($ch, $options);
+
+    $raw = curl_exec($ch);
+    $errno = curl_errno($ch);
+    $curlError = $errno ? curl_error($ch) : '';
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    if ($raw === false || $errno !== 0) {
+        return ['ok' => false, 'status' => 0, 'json' => null, 'error' => $curlError !== '' ? $curlError : 'cURL error ' . $errno];
+    }
+
+    $json = json_decode((string)$raw, true);
+    if (!is_array($json)) {
+        return [
+            'ok'     => false,
+            'status' => $status,
+            'json'   => null,
+            'error'  => 'Ответ не в формате JSON (HTTP ' . $status . ')',
+        ];
+    }
+
+    return ['ok' => $status >= 200 && $status < 300, 'status' => $status, 'json' => $json, 'error' => null];
+}
+
+/* ==================================================================
+ * Домен и endpoint
+ * ================================================================== */
+
+function b24_sanitize_domain(string $domain): string
+{
+    $domain = trim($domain);
+    $domain = preg_replace('~^[a-z][a-z0-9+.-]*://~i', '', $domain);
+    $domain = preg_replace('~[/?#].*$~s', '', (string)$domain);
+    $domain = trim((string)$domain, " \t\n\r\0\x0B.");
+
+    if ($domain === '' || !preg_match('~^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$~', $domain)) {
+        return '';
+    }
+    return strtolower($domain);
+}
+
+function b24_endpoint(string $domain, int $protocol = 1): string
+{
+    $scheme = $protocol === 0 ? 'http' : 'https';
+    return $scheme . '://' . $domain . '/rest/';
+}
+
+function b24_domain_from_referer(): string
+{
+    $referer = (string)($_SERVER['HTTP_REFERER'] ?? '');
+    if ($referer === '') {
+        return '';
+    }
+    $host = parse_url($referer, PHP_URL_HOST);
+    if (!is_string($host) || $host === '') {
+        return '';
+    }
+    $port = parse_url($referer, PHP_URL_PORT);
+    $domain = $port ? $host . ':' . $port : $host;
+    return b24_sanitize_domain($domain);
+}
+
+/* ==================================================================
+ * Данные запроса открытия приложения
+ * ================================================================== */
+
+/**
+ * Разбирает запрос, которым Битрикс24 открыл страницу приложения.
+ * DOMAIN, PROTOCOL, APP_SID приходят в query-строке, токены — в теле POST.
+ *
+ * @return array|null null, если это не запрос от Битрикс24
+ */
+function b24_frame_auth(): ?array
+{
+    $get = $_GET;
+    $post = $_POST;
+
+    $authId = trim((string)($post['AUTH_ID'] ?? $get['AUTH_ID'] ?? ''));
+    if ($authId === '') {
+        return null;
+    }
+
+    $domain = b24_sanitize_domain((string)($get['DOMAIN'] ?? $post['DOMAIN'] ?? ''));
+    if ($domain === '') {
+        $domain = b24_domain_from_referer();
+    }
+    if ($domain === '') {
+        b24_log('open: в запросе нет DOMAIN, а Referer не помог');
+        return null;
+    }
+
+    $protocol = (int)($get['PROTOCOL'] ?? $post['PROTOCOL'] ?? 1);
+
+    return [
+        'domain'            => $domain,
+        'protocol'          => $protocol === 0 ? 0 : 1,
+        'access_token'      => $authId,
+        'refresh_token'     => (string)($post['REFRESH_ID'] ?? $get['REFRESH_ID'] ?? ''),
+        'expires_in'        => max(60, (int)($post['AUTH_EXPIRES'] ?? $get['AUTH_EXPIRES'] ?? 3600)),
+        'application_token' => (string)($post['APPLICATION_TOKEN'] ?? $get['APPLICATION_TOKEN'] ?? ''),
+        'member_id'         => (string)($post['member_id'] ?? $get['member_id'] ?? ''),
+        'scope'             => (string)($post['APPLICATION_SCOPE'] ?? $get['APPLICATION_SCOPE'] ?? ''),
+        'language'          => (string)($get['LANG'] ?? $post['LANG'] ?? ''),
+    ];
+}
+
+function b24_application_token_ok(?array $portal, array $frame): bool
+{
+    if ($portal === null || empty($portal['application_token'])) {
+        return true; // приложение ещё не «привязано» к порталу
+    }
+    $incoming = (string)($frame['application_token'] ?? '');
+    if ($incoming === '') {
+        // Старые порталы могут не присылать APPLICATION_TOKEN — не блокируем,
+        // но фиксируем это в логе.
+        b24_log('open: APPLICATION_TOKEN отсутствует в запросе');
+        return true;
+    }
+    return hash_equals((string)$portal['application_token'], $incoming);
+}
+
+/* ==================================================================
+ * Портал (привязка приложения)
+ * ================================================================== */
+
+function b24_portal_file(): string
+{
+    return b24_storage_dir() . '/portal.json';
+}
+
+function b24_portal(): ?array
+{
+    $portal = b24_read_json(b24_portal_file());
+    return is_array($portal) ? $portal : null;
+}
+
+function b24_save_portal(array $data): bool
+{
+    return b24_write_json(b24_portal_file(), $data);
+}
+
+function b24_ensure_portal(array $frame, ?array $portal): array
+{
+    if ($portal === null) {
+        $portal = [
+            'domain'            => $frame['domain'],
+            'member_id'         => (string)($frame['member_id'] ?? ''),
+            'application_token' => (string)($frame['application_token'] ?? ''),
+            'installed_at'      => date('c'),
+            'updated_at'        => date('c'),
+        ];
+        b24_save_portal($portal);
+        b24_log('portal: привязан при первом открытии', ['domain' => $portal['domain']]);
+        return $portal;
+    }
+
+    $changed = false;
+    if (($portal['domain'] ?? '') !== $frame['domain']) {
+        $portal['domain'] = $frame['domain'];
+        $changed = true;
+    }
+    if (empty($portal['member_id']) && !empty($frame['member_id'])) {
+        $portal['member_id'] = (string)$frame['member_id'];
+        $changed = true;
+    }
+    if (empty($portal['application_token']) && !empty($frame['application_token'])) {
+        $portal['application_token'] = (string)$frame['application_token'];
+        $changed = true;
+    }
+    if ($changed) {
+        $portal['updated_at'] = date('c');
+        b24_save_portal($portal);
+    }
+
+    return $portal;
+}
+
+/* ==================================================================
+ * Токены пользователей
+ * ================================================================== */
+
+function b24_user_key(string $domain, string $memberId, int $userId): string
+{
+    return substr(hash('sha256', strtolower($domain) . '|' . $memberId . '|' . $userId), 0, 32);
+}
+
+function b24_user_file(string $key): string
+{
+    return b24_storage_dir('users') . '/' . $key . '.json';
+}
+
+function b24_save_user(array $ctx): bool
+{
+    $key = (string)($ctx['key'] ?? '');
+    if ($key === '') {
+        return false;
+    }
+    return b24_write_json(b24_user_file($key), $ctx);
+}
+
+/* ---------- Сервисный токен для записи в реестр ----------
+ * Реестр — отдельный список Битрикс24, и сотрудникам не нужно давать
+ * к нему доступ. Строки пишутся токеном, полученным при установке
+ * (администратор), а не токеном инициатора.
+ */
+
+function b24_service_auth_file(): string
+{
+    return b24_storage_dir() . '/service-auth.json';
+}
+
+function b24_save_service_auth(array $auth, string $domain, int $protocol = 1): bool
+{
+    $accessToken = (string)($auth['access_token'] ?? '');
+    $refreshToken = (string)($auth['refresh_token'] ?? '');
+    if ($accessToken === '' || $refreshToken === '') {
+        return false;
+    }
+
+    $endpoint = (string)($auth['client_endpoint'] ?? '');
+    if ($endpoint === '') {
+        $endpoint = b24_endpoint($domain, $protocol);
+    }
+
+    $ctx = [
+        'domain'        => $domain,
+        'protocol'      => $protocol,
+        'endpoint'      => rtrim($endpoint, '/') . '/',
+        'member_id'     => (string)($auth['member_id'] ?? ''),
+        'user_id'       => (int)($auth['user_id'] ?? 0),
+        'access_token'  => $accessToken,
+        'refresh_token' => $refreshToken,
+        'expires_at'    => time() + max(60, (int)($auth['expires_in'] ?? 3600)),
+        'key'           => 'service',
+    ];
+
+    return b24_write_json(b24_service_auth_file(), $ctx);
+}
+
+function b24_save_service_ctx(array $ctx): void
+{
+    b24_write_json(b24_service_auth_file(), $ctx);
+}
+
+function b24_service_ctx(): ?array
+{
+    $ctx = b24_read_json(b24_service_auth_file());
+    if (!is_array($ctx) || empty($ctx['access_token']) || empty($ctx['endpoint'])) {
+        return null;
+    }
+
+    if ((int)($ctx['expires_at'] ?? 0) < time() + 60) {
+        $refreshed = b24_update_json(b24_service_auth_file(), static function (array &$data) {
+            if ((int)($data['expires_at'] ?? 0) < time() + 60) {
+                b24_refresh($data);
+            }
+            return $data;
+        });
+        if (is_array($refreshed) && !empty($refreshed['access_token'])) {
+            $ctx = $refreshed;
+        }
+    }
+
+    return $ctx;
+}
+
+/* ---------- Токен страницы (вместо cookie-сессии) ----------
+ * Cookie в iframe блокируются частью браузеров (Safari, режимы
+ * «без сторонних cookie»), поэтому токены не привязываем к сессии PHP.
+ * Страница получает случайный page_token, по нему AJAX находит данные.
+ */
+
+function b24_pages_dir(): string
+{
+    return b24_storage_dir('pages');
+}
+
+function b24_pages_cleanup(): void
+{
+    $dir = b24_pages_dir();
+    $files = glob($dir . '/*.json');
+    if (!is_array($files)) {
+        return;
+    }
+    $limit = time() - B24_PAGE_TTL;
+    $processed = 0;
+    foreach ($files as $file) {
+        if (++$processed > 300) {
+            break;
+        }
+        $mtime = @filemtime($file);
+        if ($mtime !== false && $mtime < $limit) {
+            @unlink($file);
+        }
+    }
+}
+
+function b24_page_token_create(string $userKey): string
+{
+    $token = bin2hex(random_bytes(24));
+    b24_write_json(b24_pages_dir() . '/' . $token . '.json', ['user' => $userKey, 'created' => time()]);
+    b24_pages_cleanup();
+    return $token;
+}
+
+function b24_page_token_load(string $token): ?array
+{
+    if (!preg_match('~^[a-f0-9]{48}$~', $token)) {
+        return null;
+    }
+    $page = b24_read_json(b24_pages_dir() . '/' . $token . '.json');
+    if ($page === null || empty($page['user'])) {
+        return null;
+    }
+    return $page;
+}
+
+/* ==================================================================
+ * REST API
+ * ================================================================== */
+
+function b24_refresh(array &$ctx): bool
+{
+    $clientId = (string)B24_CLIENT_ID;
+    $clientSecret = (string)B24_CLIENT_SECRET;
+
+    if ($clientId === '' || $clientSecret === '' || strpos($clientId, 'ВАШ_') !== false || strpos($clientSecret, 'ВАШ_') !== false) {
+        b24_log('refresh: client_id/client_secret не заполнены в config.php');
+        return false;
+    }
+    if (empty($ctx['refresh_token'])) {
+        b24_log('refresh: нет refresh_token');
+        return false;
+    }
+
+    $query = http_build_query([
+        'grant_type'    => 'refresh_token',
+        'client_id'     => $clientId,
+        'client_secret' => $clientSecret,
+        'refresh_token' => (string)$ctx['refresh_token'],
+    ]);
+
+    foreach ([B24_TOKEN_ENDPOINT, B24_TOKEN_ENDPOINT_LEGACY] as $endpoint) {
+        $res = b24_http($endpoint . '?' . $query, null, 20);
+        $json = $res['json'];
+
+        if (is_array($json) && !empty($json['access_token'])) {
+            $ctx['access_token'] = (string)$json['access_token'];
+            if (!empty($json['refresh_token'])) {
+                $ctx['refresh_token'] = (string)$json['refresh_token'];
+            }
+            $ctx['expires_at'] = time() + max(60, (int)($json['expires_in'] ?? 3600));
+            if (!empty($json['member_id'])) {
+                $ctx['member_id'] = (string)$json['member_id'];
+            }
+            if (!empty($json['user_id'])) {
+                $ctx['user_id'] = (int)$json['user_id'];
+            }
+            // ВАЖНО: поле domain в ответе сервера авторизации — это адрес
+            // самого сервера (oauth.bitrix24.tech), а не портала.
+            // Домен портала здесь не перезаписываем.
+            b24_log('refresh: токен продлён');
+            return true;
+        }
+
+        b24_log('refresh: ошибка', [
+            'status' => $res['status'],
+            'error'  => is_array($json) ? ($json['error'] ?? '') : '',
+            'desc'   => is_array($json) ? b24_clean($json['error_description'] ?? '') : (string)$res['error'],
+        ]);
+    }
+
+    return false;
+}
+
+/**
+ * Вызов REST-метода от имени владельца токена.
+ *
+ * @param array $ctx  контекст (access_token, endpoint, refresh_token, ...)
+ * @param string $method например tasks.task.add
+ * @param array $params параметры метода
+ *
+ * @return array ответ Битрикс24 или ['error' => 'TRANSPORT', ...]
+ */
+function b24_call(array &$ctx, string $method, array $params = [], int $attempt = 0): array
+{
+    $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
+    $token = (string)($ctx['access_token'] ?? '');
+
+    if ($endpoint === '' || $token === '') {
+        return [
+            'error'             => 'NO_TOKEN',
+            'error_description' => 'В запросе нет токена доступа. Откройте приложение из Битрикс24.',
+        ];
+    }
+
+    $payload = $params;
+    $payload['auth'] = $token;
+
+    $res = b24_http($endpoint . '/' . $method, $payload);
+    if (!is_array($res['json'])) {
+        return [
+            'error'             => 'TRANSPORT',
+            'error_description' => (string)($res['error'] ?? 'Нет ответа от Битрикс24'),
+        ];
+    }
+
+    $json = $res['json'];
+    if (!isset($json['error'])) {
+        return $json;
+    }
+
+    $json['error_description'] = b24_clean($json['error_description'] ?? '');
+    $code = (string)$json['error'];
+
+    if ($attempt === 0 && in_array($code, ['expired_token', 'invalid_token'], true)) {
+        if (b24_refresh($ctx)) {
+            return b24_call($ctx, $method, $params, 1);
+        }
+    }
+
+    return $json;
+}
+
+/* ==================================================================
+ * Пользователи
+ * ================================================================== */
+
+/**
+ * Определяет сотрудника, открывшего приложение.
+ * Сначала user.current (скоуп user), при нехватке прав — profile
+ * (работает с базовым набором прав).
+ *
+ * @return array{ctx?:array, error?:array}
+ */
+function b24_bootstrap_user(array $frame): array
+{
+    $ctx = [
+        'domain'        => $frame['domain'],
+        'protocol'      => (int)$frame['protocol'],
+        'endpoint'      => b24_endpoint($frame['domain'], (int)$frame['protocol']),
+        'member_id'     => (string)$frame['member_id'],
+        'user_id'       => 0,
+        'user_name'     => '',
+        'user_position' => '',
+        'access_token'  => (string)$frame['access_token'],
+        'refresh_token' => (string)$frame['refresh_token'],
+        'expires_at'    => time() + (int)$frame['expires_in'],
+        'scope'         => (string)$frame['scope'],
+        'key'           => '',
+    ];
+
+    $me = b24_call($ctx, 'user.current', []);
+    $user = [];
+
+    if (!isset($me['error'])) {
+        $user = is_array($me['result'] ?? null) ? $me['result'] : [];
+    } else {
+        b24_log('user.current недоступен', ['error' => $me['error']]);
+
+        $profile = b24_call($ctx, 'profile', []);
+        if (isset($profile['error'])) {
+            return ['error' => $profile, 'ctx' => $ctx];
+        }
+        $user = is_array($profile['result'] ?? null) ? $profile['result'] : [];
+    }
+
+    $userId = (int)($user['ID'] ?? 0);
+    if ($userId <= 0) {
+        return [
+            'error' => [
+                'error'             => 'NO_USER',
+                'error_description' => 'Битрикс24 не вернул идентификатор сотрудника.',
+            ],
+            'ctx' => $ctx,
+        ];
+    }
+
+    $ctx['user_id'] = $userId;
+    $ctx['user_name'] = trim((string)($user['NAME'] ?? '') . ' ' . (string)($user['LAST_NAME'] ?? ''));
+    if ($ctx['user_name'] === '') {
+        $ctx['user_name'] = trim((string)($user['LAST_NAME'] ?? '') . ' ' . (string)($user['NAME'] ?? ''));
+    }
+    $ctx['user_position'] = (string)($user['WORK_POSITION'] ?? '');
+    $ctx['key'] = b24_user_key($ctx['domain'], $ctx['member_id'], $userId);
+
+    b24_save_user($ctx);
+
+    return ['ctx' => $ctx];
+}
+
+/**
+ * Список сотрудников для выбора исполнителя.
+ * Если прав на user.get нет — возвращается пустой массив,
+ * приложение продолжит работать с исполнителем «я».
+ */
+function b24_users(array &$ctx): array
+{
+    $res = b24_call($ctx, 'user.get', [
+        'filter' => ['ACTIVE' => true],
+        'select' => ['ID', 'NAME', 'LAST_NAME', 'WORK_POSITION'],
+        'sort'   => 'LAST_NAME',
+        'order'  => 'ASC',
+        'start'  => 0,
+    ]);
+
+    if (isset($res['error'])) {
+        b24_log('user.get недоступен', ['error' => $res['error']]);
+        return [];
+    }
+
+    $users = $res['result'] ?? [];
+    return is_array($users) ? $users : [];
+}
+
+/* ==================================================================
+ * Подсказки по ошибкам
+ * ================================================================== */
+
+function b24_error_hint(array $res): string
+{
+    $code = (string)($res['error'] ?? '');
+    $desc = b24_clean($res['error_description'] ?? '');
+
+    switch ($code) {
+        case 'TRANSPORT':
+            return 'Нет связи с Битрикс24: ' . ($desc !== '' ? $desc : 'сервер приложения не смог выполнить запрос')
+                . '. Проверьте, что с хостинга доступен портал и что включено расширение cURL.';
+
+        case 'NO_TOKEN':
+            return 'Приложение открыто без токена доступа. Откройте его из левого меню Битрикс24 (не по прямой ссылке).';
+
+        case 'expired_token':
+        case 'invalid_token':
+            return 'Токен доступа истёк или отозван. Обновите страницу приложения (F5).';
+
+        case 'insufficient_scope':
+            return 'Приложению не хватает прав. Обратитесь к администратору приложения.';
+
+        case 'no_install_app':
+            return 'Приложение не установлено в этом Битрикс24. Обратитесь к администратору портала.';
+
+        case 'ERROR_CORE':
+            // Самый частый отказ: в Битрикс24 сотруднику запрещено ставить задачи
+            // выбранному человеку. Текст портала: «Недостаточно прав для создания
+            // задачи на этого исполнителя».
+            if (preg_match('~недостаточно прав|нет прав|access denied~iu', $desc)) {
+                return 'Битрикс24 запретил этому сотруднику ставить задачу выбранному исполнителю ('
+                    . ($desc !== '' ? $desc : 'нет прав') . '). '
+                    . 'Это портальное правило, а не ошибка приложения: '
+                    . 'администратор включает его в «Задачи и проекты → Ещё → Права доступа» — '
+                    . 'в роли сотрудника (обычно «Менеджер») нужны права «Постановка задач сотрудникам своего отдела», '
+                    . '«Постановка задач начальнику своего отдела», «Постановка задач сотрудникам других отделов» '
+                    . 'и «Постановка задач начальникам других отделов». '
+                    . 'Пока прав нет — выберите себя или добавьте обоих в общий проект.';
+            }
+            return $desc !== '' ? $desc : 'Битрикс24 отклонил создание задачи.';
+
+        case 'ACCESS_DENIED':
+            return 'Битрикс24 запретил действие: '
+                . ($desc !== '' ? $desc : 'недостаточно прав') . '. '
+                . 'Для назначения задачи другому сотруднику нужны права на постановку задач '
+                . '(«Задачи и проекты → Ещё → Права доступа»).';
+
+        case 'PAYMENT_REQUIRED':
+            return 'В Битрикс24 закончился пробный период или подписка — REST API недоступен.';
+
+        default:
+            return $desc !== '' ? $desc : ('Ошибка Битрикс24: ' . ($code !== '' ? $code : 'неизвестная'));
+    }
+}
+
+/* ==================================================================
+ * Общие HTML-страницы (ошибки, «откройте из Битрикс24»)
+ * ================================================================== */
+
+function b24_base_css(): string
+{
+    return <<<'CSS'
+*{box-sizing:border-box}
+body.page{margin:0;padding:24px;background:#f4f6f8;color:#1a1a1a;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:15px;line-height:1.45}
+.card{background:#fff;border-radius:12px;padding:24px 28px;box-shadow:0 2px 12px rgba(0,0,0,.06);max-width:760px;margin:0 auto 20px}
+h1{font-size:1.35rem;margin:0 0 10px}
+h2{font-size:1.1rem;margin:0 0 12px}
+p{margin:0 0 12px}
+.muted{color:#6b7280}
+.small{font-size:.85rem}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.85rem;background:#f1f3f7;padding:1px 5px;border-radius:4px}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.78rem;font-weight:600}
+.badge.err{background:#fde8e8;color:#a12626}
+.badge.warn{background:#fff4d6;color:#8a6100}
+.badge.ok{background:#e6f7e6;color:#1d6b1d}
+.hint{border-left:3px solid #2e5bff;background:#f5f8ff;padding:12px 14px;border-radius:6px;margin:14px 0}
+.hint ul{margin:8px 0 0 18px;padding:0}
+.hint li{margin:4px 0}
+pre{background:#f1f3f7;padding:10px 12px;border-radius:8px;overflow:auto;font-size:.8rem}
+a{color:#2e5bff}
+CSS;
+}
+
+function b24_page_head(string $title): void
+{
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+    echo '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">';
+    echo '<meta name="viewport" content="width=device-width, initial-scale=1">';
+    echo '<title>' . b24_h($title) . '</title><style>' . b24_base_css() . '</style></head><body class="page">';
+}
+
+function b24_page_foot(): void
+{
+    echo '</body></html>';
+}
+
+function b24_page_error(int $status, string $title, string $text, array $details = []): void
+{
+    http_response_code($status);
+    b24_page_head($title);
+    echo '<div class="card">';
+    echo '<h1>' . b24_h($title) . '</h1>';
+    echo '<p>' . b24_h($text) . '</p>';
+    if ($details) {
+        echo '<div class="hint"><ul>';
+        foreach ($details as $item) {
+            echo '<li>' . b24_h((string)$item) . '</li>';
+        }
+        echo '</ul></div>';
+    }
+    echo '<p class="muted small">Если приложение открыто из Битрикс24, обновите страницу.</p>';
+    echo '</div>';
+    b24_page_foot();
+}
+
+function b24_page_outside(): void
+{
+    b24_page_head('Приложение Битрикс24');
+    echo '<div class="card">';
+    echo '<h1>Согласование договоров</h1>';
+    echo '<p>Этот адрес — обработчик локального приложения Битрикс24. '
+        . 'Страница работает только внутри Битрикс24: она получает токены сотрудника '
+        . 'в момент открытия приложения.</p>';
+    echo '<div class="hint"><ul>';
+    echo '<li>Откройте приложение из левого меню Битрикс24 — оно откроется во фрейме.</li>';
+    echo '<li>Если открыть адрес напрямую в браузере, токенов нет и создать задачу нельзя.</li>';
+    echo '<li>Проверка сервера: <a href="diagnose.php">diagnose.php</a>.</li>';
+    echo '</ul></div>';
+    echo '</div>';
+    b24_page_foot();
+}
+
+/* ==================================================================
+ * Идентификаторы, админы, настройки
+ * ================================================================== */
+
+/**
+ * Приводит список ID из массива или строки "1,2,3" к массиву int.
+ *
+ * @param mixed $value
+ * @return int[]
+ */
+function b24_ids($value): array
+{
+    if (is_string($value)) {
+        $value = preg_split('~[,\s]+~', trim($value)) ?: [];
+    }
+    if (!is_array($value)) {
+        return [];
+    }
+
+    $ids = [];
+    foreach ($value as $item) {
+        $id = (int)$item;
+        if ($id > 0 && !in_array($id, $ids, true)) {
+            $ids[] = $id;
+        }
+    }
+    return $ids;
+}
+
+function b24_is_admin(int $userId): bool
+{
+    return $userId > 0 && in_array($userId, b24_ids(B24_ADMIN_IDS), true);
+}
+
+/**
+ * Приводит проверяющих к списку [id, stage].
+ * Принимает JSON, массив или строку "2:1,4:2".
+ */
+function b24_normalize_approvers($raw): array
+{
+    if (is_string($raw)) {
+        $raw = trim($raw);
+        if ($raw === '') {
+            return [];
+        }
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            $raw = $decoded;
+        } elseif (is_numeric($decoded)) {
+            $raw = [['id' => (int)$decoded, 'stage' => 1]];
+        } else {
+            $items = preg_split('~[,\s]+~', $raw) ?: [];
+            $raw = [];
+            foreach ($items as $item) {
+                $parts = explode(':', $item);
+                $raw[] = ['id' => (int)$parts[0], 'stage' => (int)($parts[1] ?? 1)];
+            }
+        }
+    } elseif (is_int($raw) || is_float($raw)) {
+        $raw = [['id' => (int)$raw, 'stage' => 1]];
+    }
+    if (!is_array($raw)) {
+        return [];
+    }
+
+    $out = [];
+    foreach ($raw as $row) {
+        if (is_array($row)) {
+            $id = (int)($row['id'] ?? 0);
+            $stage = (int)($row['stage'] ?? 1);
+        } else {
+            $id = (int)$row;
+            $stage = 1;
+        }
+        if ($id <= 0) {
+            continue;
+        }
+        if ($stage < 1 || $stage > 3) {
+            $stage = 1;
+        }
+        if (!isset($out[$id])) {
+            $out[$id] = ['id' => $id, 'stage' => $stage];
+        }
+    }
+
+    $out = array_values($out);
+    usort($out, static function (array $a, array $b): int {
+        return $a['stage'] <=> $b['stage'] ?: $a['id'] <=> $b['id'];
+    });
+
+    return $out;
+}
+
+/**
+ * Видит ли сотрудник все договоры (админ или из списка «доступ ко всем»).
+ */
+function b24_can_view_all(int $userId, ?array $settings = null): bool
+{
+    if ($userId <= 0) {
+        return false;
+    }
+    if (b24_is_admin($userId)) {
+        return true;
+    }
+    $settings = $settings ?? b24_settings();
+    return in_array($userId, b24_ids($settings['view_all'] ?? []), true);
+}
+
+function b24_settings_file(): string
+{
+    return b24_storage_dir() . '/settings.json';
+}
+
+/**
+ * Настройки приложения, заданные администратором в вкладке «Настройки».
+ * Пока админ ничего не сохранял — берутся значения из config.php.
+ */
+function b24_settings(): array
+{
+    $configuredApprover = (int)B24_DEFAULT_APPROVER_ID;
+    $defaults = [
+        'default_auditors'  => b24_ids(B24_DEFAULT_AUDITOR_IDS),
+        'default_approver'  => $configuredApprover,
+        'default_approvers' => $configuredApprover > 0 ? [['id' => $configuredApprover, 'stage' => 1]] : [],
+        'approvers'         => [],
+        'view_all'          => b24_ids(B24_VIEW_ALL_IDS),
+    ];
+
+    $saved = b24_read_json(b24_settings_file());
+    if (!is_array($saved)) {
+        return $defaults;
+    }
+
+    $settings = $defaults;
+    if (isset($saved['default_auditors'])) {
+        $settings['default_auditors'] = b24_ids($saved['default_auditors']);
+    }
+    if (isset($saved['default_approvers'])) {
+        $settings['default_approvers'] = b24_normalize_approvers($saved['default_approvers']);
+    } elseif (isset($saved['default_approver'])) {
+        $savedApprover = (int)$saved['default_approver'];
+        $settings['default_approvers'] = $savedApprover > 0
+            ? [['id' => $savedApprover, 'stage' => 1]]
+            : [];
+    }
+    $settings['default_approver'] = $settings['default_approvers']
+        ? (int)$settings['default_approvers'][0]['id']
+        : 0;
+    if (isset($saved['view_all'])) {
+        $settings['view_all'] = b24_ids($saved['view_all']);
+    }
+    if (isset($saved['approvers']) && is_array($saved['approvers'])) {
+        $map = [];
+        foreach ($saved['approvers'] as $initiator => $approverValue) {
+            $initiator = (int)$initiator;
+            $list = b24_normalize_approvers($approverValue);
+            if ($initiator > 0 && $list) {
+                $map[(string)$initiator] = $list;
+            }
+        }
+        $settings['approvers'] = $map;
+    }
+
+    return $settings;
+}
+
+function b24_save_settings(array $settings): bool
+{
+    $defaultApprovers = b24_normalize_approvers($settings['default_approvers'] ?? []);
+    if (!$defaultApprovers && (int)($settings['default_approver'] ?? 0) > 0) {
+        $defaultApprovers = [['id' => (int)$settings['default_approver'], 'stage' => 1]];
+    }
+
+    $normalized = [
+        'default_auditors'  => b24_ids($settings['default_auditors'] ?? []),
+        'default_approver'  => $defaultApprovers ? (int)$defaultApprovers[0]['id'] : 0,
+        'default_approvers' => $defaultApprovers,
+        'approvers'         => [],
+        'view_all'          => b24_ids($settings['view_all'] ?? []),
+    ];
+
+    if (isset($settings['approvers']) && is_array($settings['approvers'])) {
+        foreach ($settings['approvers'] as $initiator => $approverValue) {
+            $initiator = (int)$initiator;
+            $list = b24_normalize_approvers($approverValue);
+            if ($initiator > 0 && $list) {
+                $normalized['approvers'][(string)$initiator] = $list;
+            }
+        }
+    }
+
+    return b24_write_json(b24_settings_file(), $normalized);
+}
+
+/**
+ * Проверяющие по умолчанию для сотрудника (со стадиями).
+ * Приоритет: персональное назначение (стадия 1) → список по умолчанию → первый админ.
+ *
+ * @return array<int, array{id:int,stage:int}>
+ */
+function b24_approvers_for(int $initiatorId, ?array $settings = null): array
+{
+    $settings = $settings ?? b24_settings();
+    $map = $settings['approvers'] ?? [];
+
+    if (!empty($map[(string)$initiatorId])) {
+        $list = b24_normalize_approvers($map[(string)$initiatorId]);
+        if ($list) {
+            return $list;
+        }
+    }
+
+    $defaults = b24_normalize_approvers($settings['default_approvers'] ?? []);
+    if ($defaults) {
+        return $defaults;
+    }
+
+    if ((int)($settings['default_approver'] ?? 0) > 0) {
+        return [['id' => (int)$settings['default_approver'], 'stage' => 1]];
+    }
+
+    $admins = b24_ids(B24_ADMIN_IDS);
+    return $admins ? [['id' => (int)$admins[0], 'stage' => 1]] : [];
+}
+
+/**
+ * Первый проверяющий по умолчанию (для старых мест кода).
+ */
+function b24_approver_for(int $initiatorId, ?array $settings = null): int
+{
+    $list = b24_approvers_for($initiatorId, $settings);
+    return $list ? (int)$list[0]['id'] : 0;
+}
+
+/* ==================================================================
+ * Сотрудники (с кешем) и компании
+ * ================================================================== */
+
+function b24_users_cache_file(array $ctx): string
+{
+    $key = substr(hash('sha256', strtolower((string)$ctx['domain']) . '|' . (string)$ctx['member_id']), 0, 12);
+    return b24_storage_dir('cache') . '/users-' . $key . '.json';
+}
+
+/**
+ * Все активные сотрудники портала. Обновляется не чаще B24_USERS_CACHE_TTL.
+ *
+ * @return array<int, array>
+ */
+function b24_all_users(array &$ctx, bool $force = false): array
+{
+    $file = b24_users_cache_file($ctx);
+    $cache = b24_read_json($file);
+
+    if (!$force && is_array($cache) && (int)($cache['ts'] ?? 0) + (int)B24_USERS_CACHE_TTL > time()) {
+        $cached = $cache['users'] ?? null;
+        if (is_array($cached) && $cached) {
+            return $cached;
+        }
+    }
+
+    $users = [];
+    $start = 0;
+
+    for ($page = 0; $page < 20; $page++) {
+        $res = b24_call($ctx, 'user.get', [
+            'filter' => ['ACTIVE' => true],
+            'select' => ['ID', 'NAME', 'LAST_NAME', 'SECOND_NAME', 'WORK_POSITION'],
+            'sort'   => 'LAST_NAME',
+            'order'  => 'ASC',
+            'start'  => $start,
+        ]);
+
+        if (isset($res['error'])) {
+            b24_log('user.get: ошибка', ['error' => (string)$res['error']]);
+            break;
+        }
+
+        $batch = is_array($res['result'] ?? null) ? $res['result'] : [];
+        if (!$batch) {
+            break;
+        }
+
+        foreach ($batch as $item) {
+            $id = (int)($item['ID'] ?? 0);
+            if ($id > 0 && !isset($users[$id])) {
+                $users[$id] = $item;
+            }
+        }
+
+        if (empty($res['next'])) {
+            break;
+        }
+        $start = (int)$res['next'];
+    }
+
+    $users = array_values($users);
+    if ($users) {
+        b24_write_json($file, ['ts' => time(), 'users' => $users]);
+    }
+
+    return $users;
+}
+
+function b24_user_name(array $user): string
+{
+    $name = trim((string)($user['LAST_NAME'] ?? '') . ' ' . (string)($user['NAME'] ?? ''));
+    if ($name === '') {
+        $name = 'Сотрудник №' . (int)($user['ID'] ?? 0);
+    }
+    return $name;
+}
+
+/**
+ * Компании для автодополнения: CRM, свой список Битрикс24 или ничего.
+ *
+ * @return array<int, array{id:int,title:string}>
+ */
+function b24_companies(array &$ctx, string $query = '', int $limit = 25): array
+{
+    $source = strtolower(trim((string)B24_COMPANY_SOURCE));
+    $query = trim($query);
+    $out = [];
+
+    if ($source === 'crm') {
+        $params = [
+            'filter' => [],
+            'select' => ['ID', 'TITLE'],
+            'order'  => ['TITLE' => 'ASC'],
+            'start'  => 0,
+        ];
+        if ($query !== '') {
+            $params['filter']['%TITLE'] = $query;
+        }
+
+        $res = b24_call($ctx, 'crm.company.list', $params);
+        if (isset($res['error'])) {
+            b24_log('crm.company.list: ошибка', [
+                'error' => (string)$res['error'],
+                'desc'  => b24_clean($res['error_description'] ?? ''),
+            ]);
+            return [];
+        }
+
+        foreach ((array)($res['result'] ?? []) as $item) {
+            $id = (int)($item['ID'] ?? 0);
+            $title = trim((string)($item['TITLE'] ?? ''));
+            if ($id > 0 && $title !== '') {
+                $out[] = ['id' => $id, 'title' => $title];
+            }
+            if (count($out) >= $limit) {
+                break;
+            }
+        }
+        return $out;
+    }
+
+    if ($source === 'lists' && (int)B24_COMPANIES_IBLOCK_ID > 0) {
+        $res = b24_call($ctx, 'lists.element.get', [
+            'IBLOCK_TYPE_ID' => (string)B24_COMPANIES_IBLOCK_TYPE,
+            'IBLOCK_ID'      => (int)B24_COMPANIES_IBLOCK_ID,
+            'start'          => 0,
+        ]);
+        if (isset($res['error'])) {
+            b24_log('lists.element.get (компании): ошибка', ['error' => (string)$res['error']]);
+            return [];
+        }
+
+        $elements = $res['result'] ?? [];
+        if (!is_array($elements)) {
+            return [];
+        }
+
+        $needle = function_exists('mb_strtolower') ? mb_strtolower($query) : strtolower($query);
+        foreach ($elements as $key => $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $id = (int)($item['ID'] ?? (is_int($key) ? $key : 0));
+            $title = trim((string)($item['NAME'] ?? ''));
+            if ($title === '' && (string)B24_COMPANIES_FIELD !== 'NAME') {
+                $title = trim((string)($item['PROPERTIES'][(string)B24_COMPANIES_FIELD]['VALUE'] ?? ''));
+            }
+            if ($id <= 0 || $title === '') {
+                continue;
+            }
+            $haystack = function_exists('mb_strtolower') ? mb_strtolower($title) : strtolower($title);
+            if ($needle !== '' && strpos($haystack, $needle) === false) {
+                continue;
+            }
+            $out[] = ['id' => $id, 'title' => $title];
+            if (count($out) >= $limit) {
+                break;
+            }
+        }
+    }
+
+    return $out;
+}
+
+function b24_task_path(int $userId, string $taskId): string
+{
+    return '/company/personal/user/' . $userId . '/tasks/task/view/' . rawurlencode($taskId) . '/';
+}
+
+/* ==================================================================
+ * Диск и файлы к задаче
+ * ================================================================== */
+
+function b24_disk_cache_file(array $ctx): string
+{
+    $key = substr(hash('sha256', 'disk|' . strtolower((string)$ctx['domain']) . '|' . (string)$ctx['member_id']), 0, 12);
+    return b24_storage_dir('cache') . '/disk-' . $key . '.json';
+}
+
+/**
+ * ID хранилища на Диске сотрудника (для загрузки скана).
+ */
+function b24_disk_storage_id(array &$ctx): int
+{
+    $file = b24_disk_cache_file($ctx);
+    $cache = b24_read_json($file);
+    if (is_array($cache) && (int)($cache['id'] ?? 0) > 0) {
+        return (int)$cache['id'];
+    }
+
+    $res = b24_call($ctx, 'disk.storage.getlist', []);
+    if (isset($res['error'])) {
+        b24_log('disk.storage.getlist: ошибка', ['error' => (string)$res['error']]);
+        return 0;
+    }
+
+    $storages = $res['result'] ?? [];
+    $storageId = 0;
+    if (is_array($storages)) {
+        foreach ($storages as $storage) {
+            $id = (int)($storage['ID'] ?? 0);
+            if ($id > 0) {
+                $storageId = $id;
+                break;
+            }
+        }
+    }
+
+    if ($storageId > 0) {
+        b24_write_json($file, ['id' => $storageId, 'ts' => time()]);
+    }
+
+    return $storageId;
+}
+
+/**
+ * Загружает скан договора на Диск.
+ *
+ * @return array{file:int,url:string,name:string,error?:string}
+ */
+function b24_upload_scan(array &$ctx, string $tmpPath, string $fileName): array
+{
+    $storageId = b24_disk_storage_id($ctx);
+    if ($storageId <= 0) {
+        return ['file' => 0, 'url' => '', 'name' => '', 'error' => 'Нет доступа к Диску. Приложению нужен скоуп disk.'];
+    }
+
+    $content = @file_get_contents($tmpPath);
+    if (!is_string($content) || $content === '') {
+        return ['file' => 0, 'url' => '', 'name' => '', 'error' => 'Не удалось прочитать загруженный файл.'];
+    }
+
+    $res = b24_call($ctx, 'disk.storage.uploadFile', [
+        'id'                 => $storageId,
+        'data'               => ['NAME' => $fileName],
+        'fileContent'        => [$fileName, base64_encode($content)],
+        'generateUniqueName' => true,
+    ]);
+
+    if (isset($res['error'])) {
+        b24_log('disk.storage.uploadFile: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+        return ['file' => 0, 'url' => '', 'name' => '', 'error' => b24_error_hint($res)];
+    }
+
+    $fileId = (int)($res['result']['ID'] ?? 0);
+    if ($fileId <= 0) {
+        return ['file' => 0, 'url' => '', 'name' => '', 'error' => 'Диск не вернул ID файла.'];
+    }
+
+    return [
+        'file' => $fileId,
+        'url'  => (string)($res['result']['DOWNLOAD_URL'] ?? ''),
+        'name' => $fileName,
+    ];
+}
+
+/**
+ * Прикрепляет файл с Диска к задаче.
+ *
+ * @return string|null текст ошибки или null
+ */
+function b24_attach_scan(array &$ctx, int $taskId, int $fileId): ?string
+{
+    $res = b24_call($ctx, 'tasks.task.files.attach', [
+        'taskId' => $taskId,
+        'fileId' => $fileId,
+    ]);
+
+    if (isset($res['error'])) {
+        b24_log('tasks.task.files.attach: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+        return b24_error_hint($res);
+    }
+
+    return null;
+}
+
+function b24_complete_task(array &$ctx, int $taskId): void
+{
+    $res = b24_call($ctx, 'tasks.task.complete', ['taskId' => $taskId]);
+    if (isset($res['error'])) {
+        b24_log('tasks.task.complete: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+    }
+}
+
+/* ==================================================================
+ * Контекст сотрудника по токену страницы
+ * ================================================================== */
+
+function b24_page_ctx(string $pageToken): ?array
+{
+    $page = b24_page_token_load($pageToken);
+    if ($page === null) {
+        return null;
+    }
+    $data = b24_read_json(b24_user_file((string)$page['user']));
+    return is_array($data) ? $data : null;
+}
+
+/**
+ * Меняет контекст сотрудника под блокировкой (там же сохраняется
+ * обновлённый при продлении токен).
+ */
+function b24_user_mutate(string $pageToken, callable $fn)
+{
+    $page = b24_page_token_load($pageToken);
+    if ($page === null) {
+        return null;
+    }
+    $file = b24_user_file((string)$page['user']);
+    if (!is_file($file)) {
+        return null;
+    }
+
+    return b24_update_json($file, function (array &$ctx) use ($fn) {
+        return $fn($ctx);
+    });
+}

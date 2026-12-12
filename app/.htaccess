@@ -1,0 +1,22 @@
+# Приложение открывается во фрейме Битрикс24 — снимаем запрет на встраивание.
+# Если хостинг сам ставит X-Frame-Options, эта строка его убирает.
+<IfModule mod_headers.c>
+    Header always unset X-Frame-Options
+    Header always set Content-Security-Policy "frame-ancestors 'self' https://*.bitrix24.ru https://*.bitrix24.com https://*.bitrix24.by https://*.bitrix24.kz https://*.bitrix24.tech"
+</IfModule>
+
+# Служебные файлы не отдаём в браузер.
+<FilesMatch "^(config\.php|b24\.php|contracts\.php|actions\.php|registry_setup\.php)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# Не показываем список файлов в папке.
+<IfModule mod_autoindex.c>
+    Options -Indexes
+</IfModule>
