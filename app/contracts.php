@@ -647,9 +647,12 @@ function b24_registry_add(array &$ctx, array $contract): array
     $payload = b24_registry_payload($contract);
     $companyId = (int)($contract['company_id'] ?? 0);
     b24_log('registry: добавляю строку', [
+        'version'      => (string)B24_APP_VERSION,
         'iblock'       => (int)B24_REGISTRY_IBLOCK_ID,
         'company'      => (string)($contract['company'] ?? ''),
-        'company_crm'  => $payload['company_crm'] ?? '',
+        'company_id'   => (int)($contract['company_id'] ?? 0),
+        'source'       => (string)B24_COMPANY_SOURCE,
+        'company_crm'  => $payload['company_crm'] ?? '—',
         'fields'       => array_keys($payload),
     ]);
 
@@ -684,13 +687,24 @@ function b24_registry_add(array &$ctx, array $contract): array
     }
 
     if (isset($res['error'])) {
+        $errorDesc = b24_clean($res['error_description'] ?? '');
         b24_log('lists.element.add: ошибка', [
             'error'       => (string)$res['error'],
-            'desc'        => b24_clean($res['error_description'] ?? ''),
+            'desc'        => $errorDesc,
             'iblock'      => (int)B24_REGISTRY_IBLOCK_ID,
-            'company_crm' => $params['FIELDS']['company_crm'] ?? '',
+            'company_id'  => $companyId,
+            'source'      => (string)B24_COMPANY_SOURCE,
+            'company_crm' => $params['FIELDS']['company_crm'] ?? '—',
             'fields'      => array_keys($payload),
         ]);
+
+        if (stripos($errorDesc, 'Компания CRM') !== false
+            && !isset($params['FIELDS']['company_crm'])) {
+            return ['id' => 0, 'error' => 'Поле «Компания CRM» обязательно в списке, '
+                . 'но компания введена без привязки к CRM. Снимите у поля «Компания CRM» '
+                . 'галочку «Обязательное» или выберите компанию из CRM.'];
+        }
+
         return ['id' => 0, 'error' => b24_error_hint($res)];
     }
 

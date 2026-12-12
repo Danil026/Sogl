@@ -316,7 +316,7 @@ if (!defined('B24_SCAN_FOLDER_NAME')) {
     define('B24_SCAN_FOLDER_NAME', 'Сканы договоров');
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '3.1');
+    define('B24_APP_VERSION', '3.2');
 }
 
 /* ------------------------------------------------------------------
