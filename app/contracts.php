@@ -173,6 +173,28 @@ function b24_contracts_file(): string
 }
 
 /**
+ * Битрикс24 возвращает значения свойств списка как строку, массив
+ * или объект {"id": "значение"}. Приводим к строке.
+ */
+function b24_registry_value($value): string
+{
+    if (is_scalar($value)) {
+        return trim((string)$value);
+    }
+    if (is_array($value)) {
+        $parts = [];
+        foreach ($value as $item) {
+            $part = b24_registry_value($item);
+            if ($part !== '') {
+                $parts[] = $part;
+            }
+        }
+        return implode(', ', array_values(array_unique($parts)));
+    }
+    return '';
+}
+
+/**
  * Договор из строки реестра. Все рабочие поля (стадии, история, срок)
  * лежат в служебном поле CONTRACT_JSON — реестр является единственным
  * хранилищем, локального contracts.json больше нет.
@@ -188,10 +210,13 @@ function b24_contract_from_element(array $element): ?array
     $contract = [];
 
     $jsonProperty = (string)(B24_REGISTRY_FIELDS['contract_json'] ?? '');
-    if ($jsonProperty !== '' && isset($fields[$jsonProperty]) && is_string($fields[$jsonProperty])) {
-        $decoded = json_decode($fields[$jsonProperty], true);
-        if (is_array($decoded)) {
-            $contract = $decoded;
+    if ($jsonProperty !== '' && isset($fields[$jsonProperty])) {
+        $json = b24_registry_value($fields[$jsonProperty]);
+        if ($json !== '') {
+            $decoded = json_decode($json, true);
+            if (is_array($decoded)) {
+                $contract = $decoded;
+            }
         }
     }
 
@@ -200,8 +225,7 @@ function b24_contract_from_element(array $element): ?array
         if ($property === '') {
             return '';
         }
-        $value = $fields[$property] ?? '';
-        return is_scalar($value) ? trim((string)$value) : '';
+        return b24_registry_value($fields[$property] ?? '');
     };
 
     if (!$contract) {
@@ -557,6 +581,11 @@ function b24_registry_fetch(array &$ctx): ?array
         $guard++;
     } while ($start > 0 && $guard < 100);
 
+    b24_log('registry: прочитано строк', [
+        'count'  => count($byId),
+        'iblock' => (int)B24_REGISTRY_IBLOCK_ID,
+    ]);
+
     return $byId;
 }
 
@@ -571,8 +600,7 @@ function b24_registry_patch_from_element(array $contract, array $element): array
         if ($property === '') {
             return '';
         }
-        $value = $fields[$property] ?? '';
-        return is_scalar($value) ? trim((string)$value) : '';
+        return b24_registry_value($fields[$property] ?? '');
     };
 
     $patch = [];
