@@ -135,6 +135,8 @@ if (!in_array($companySource, ['crm', 'lists', 'manual'], true)) {
     $companySource = 'manual';
 }
 
+b24_contracts_sync_registry($ctx);
+
 $contracts = b24_contracts_visible_list(b24_contracts_all(), $me, $viewAll);
 
 $pendingApprovals = 0;
@@ -160,6 +162,13 @@ $viewAllPreselect = [];
 foreach (b24_ids($settings['view_all'] ?? []) as $viewAllId) {
     if (isset($usersById[$viewAllId])) {
         $viewAllPreselect[] = ['id' => $viewAllId, 'name' => b24_user_name($usersById[$viewAllId])];
+    }
+}
+
+$scanUploaderPreselect = [];
+foreach (b24_ids($settings['scan_uploaders'] ?? []) as $scanUploaderId) {
+    if (isset($usersById[$scanUploaderId])) {
+        $scanUploaderPreselect[] = ['id' => $scanUploaderId, 'name' => b24_user_name($usersById[$scanUploaderId])];
     }
 }
 
@@ -649,6 +658,17 @@ header('Cache-Control: no-store');
             </div>
 
             <div class="card">
+                <h2>Кто может прикладывать скан</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Если инициатор уволился или недоступен, скан может приложить любой сотрудник
+                    из этого списка. Они также видят все договоры.
+                </p>
+                <?= b24_people_picker('scan-uploaders', $users, $scanUploaderPreselect, [
+                    'placeholder' => 'Только инициатор и администраторы',
+                ]) ?>
+            </div>
+
+            <div class="card">
                 <h2>Наблюдатели по умолчанию</h2>
                 <p class="muted small" style="margin:0 0 10px">
                     Этот список подставляется в новое согласование. Менять его может только администратор.
@@ -734,8 +754,8 @@ header('Cache-Control: no-store');
                     <dd>
                         <?php if (b24_registry_enabled()): ?>
                             список #<?= (int)B24_REGISTRY_IBLOCK_ID ?>
-                            <?php if (b24_registry_url($domain) !== ''): ?>
-                                · <a class="link" href="<?= b24_h(b24_registry_url($domain)) ?>" target="_blank" rel="noopener">открыть</a>
+                            <?php if (b24_registry_url($domain, (int)$ctx['protocol']) !== ''): ?>
+                                · <a class="link" href="<?= b24_h(b24_registry_url($domain, (int)$ctx['protocol'])) ?>" target="_blank" rel="noopener">открыть</a>
                             <?php endif; ?>
                         <?php else: ?>
                             не настроен (B24_REGISTRY_IBLOCK_ID = 0) — договоры хранятся только в приложении
@@ -1817,6 +1837,7 @@ header('Cache-Control: no-store');
 
             var auditors = pickers['default-auditors'] ? pickers['default-auditors'].getIds() : [];
             var viewAll = pickers['view-all'] ? pickers['view-all'].getIds() : [];
+            var scanUploaders = pickers['scan-uploaders'] ? pickers['scan-uploaders'].getIds() : [];
 
             var defaultApprovers = [];
             document.querySelectorAll('#defaultApproverRows .default-approver-row').forEach(function (row) {
@@ -1842,6 +1863,7 @@ header('Cache-Control: no-store');
             body.append('page_token', APP.pageToken);
             body.append('auditors', auditors.join(','));
             body.append('view_all', viewAll.join(','));
+            body.append('scan_uploaders', scanUploaders.join(','));
             body.append('default_approvers', JSON.stringify(defaultApprovers));
             body.append('maps', JSON.stringify(maps));
 

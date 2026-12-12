@@ -211,7 +211,7 @@ function b24_registry_enabled(): bool
     return (int)B24_REGISTRY_IBLOCK_ID > 0;
 }
 
-function b24_registry_url(string $domain): string
+function b24_registry_url(string $domain, int $protocol = 1): string
 {
     if ((string)B24_REGISTRY_URL !== '') {
         return (string)B24_REGISTRY_URL;
@@ -220,7 +220,11 @@ function b24_registry_url(string $domain): string
         return '';
     }
     if (b24_registry_enabled()) {
-        return 'https://' . $domain . '/company/lists/' . (int)B24_REGISTRY_IBLOCK_ID . '/';
+        $scheme = (string)B24_PORTAL_SCHEME;
+        if ($scheme !== 'http' && $scheme !== 'https') {
+            $scheme = $protocol === 0 ? 'http' : 'https';
+        }
+        return $scheme . '://' . $domain . '/company/lists/' . (int)B24_REGISTRY_IBLOCK_ID . '/';
     }
     return '';
 }
@@ -331,6 +335,186 @@ function b24_registry_call(array &$ctx, string $method, array $params): array
         return $result;
     }
     return b24_call($ctx, $method, $params);
+}
+
+/**
+ * Забирает элементы реестра. null — если реестр недоступен (не трогаем
+ * локальные записи, чтобы случайная ошибка не удалила договоры).
+ *
+ * @return array<int,array>|null
+ */
+function b24_registry_fetch(array &$ctx): ?array
+{
+    if (!b24_registry_enabled()) {
+        return null;
+    }
+
+    $res = b24_registry_call($ctx, 'lists.element.get', [
+        'IBLOCK_TYPE_ID' => (string)B24_REGISTRY_IBLOCK_TYPE,
+        'IBLOCK_ID'      => (int)B24_REGISTRY_IBLOCK_ID,
+    ]);
+    if (isset($res['error'])) {
+        b24_log('lists.element.get: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+        return null;
+    }
+
+    $result = $res['result'] ?? null;
+    if (is_array($result) && isset($result['elements']) && is_array($result['elements'])) {
+        $result = $result['elements'];
+    }
+    if (!is_array($result)) {
+        return null;
+    }
+
+    $byId = [];
+    foreach ($result as $element) {
+        if (!is_array($element)) {
+            continue;
+        }
+        $elementId = (int)($element['ID'] ?? 0);
+        if ($elementId > 0) {
+            $byId[$elementId] = $element;
+        }
+    }
+    return $byId;
+}
+
+/**
+ * Что изменилось в строке реестра по сравнению с локальным договором.
+ */
+function b24_registry_patch_from_element(array $contract, array $element): array
+{
+    $fields = is_array($element['FIELDS'] ?? null) ? $element['FIELDS'] : $element;
+    $read = static function (string $key) use ($fields): string {
+        $property = (string)(B24_REGISTRY_FIELDS[$key] ?? '');
+        if ($property === '') {
+            return '';
+        }
+        $value = $fields[$property] ?? '';
+        return is_scalar($value) ? trim((string)$value) : '';
+    };
+
+    $patch = [];
+
+    $companyText = $read('company_text');
+    if ($companyText !== '' && $companyText !== (string)($contract['company'] ?? '')) {
+        $patch['company'] = $companyText;
+    }
+
+    $companyCrm = $read('company_crm');
+    if (preg_match('~^CO_(\d+)$~', $companyCrm, $match)) {
+        $patch['company_id'] = (int)$match[1];
+    }
+
+    $typeLabel = $read('document_type');
+    if ($typeLabel !== '') {
+        $typeKey = array_search($typeLabel, (array)B24_DOCUMENT_TYPES, true);
+        if ($typeKey !== false) {
+            $patch['document_type'] = (string)$typeKey;
+            $patch['document_type_label'] = $typeLabel;
+        }
+    }
+
+    $statusMap = [
+        'Обсуждение'  => 'discussion',
+        'На проверке' => 'on_review',
+        'Согласовано' => 'approved',
+        'Возвращено'  => 'rejected',
+    ];
+    $statusLabel = $read('status');
+    if (isset($statusMap[$statusLabel]) && $statusMap[$statusLabel] !== (string)($contract['status'] ?? '')) {
+        $patch['status'] = $statusMap[$statusLabel];
+    }
+
+    $taskLink = $read('task');
+    if ($taskLink !== '') {
+        if (preg_match('~/tasks/task/view/(\d+)/~', $taskLink, $match)) {
+            $patch['task_id'] = (int)$match[1];
+        }
+        $patch['task_link'] = $taskLink;
+        $taskPath = parse_url($taskLink, PHP_URL_PATH);
+        if (is_string($taskPath) && $taskPath !== '') {
+            $patch['task_path'] = $taskPath;
+        }
+    }
+
+    $scanUrl = $read('scan');
+    if ($scanUrl !== '') {
+        $patch['scan_url'] = $scanUrl;
+    }
+
+    return $patch;
+}
+
+/**
+ * Синхронизация с реестром: реестр — источник истины.
+ * Если строку удалили в Битрикс24, локальная запись удаляется,
+ * задача при этом не трогается.
+ */
+function b24_contracts_sync_registry(array &$ctx): void
+{
+    static $done = false;
+    if ($done || !b24_registry_enabled()) {
+        return;
+    }
+    $done = true;
+
+    $elements = b24_registry_fetch($ctx);
+    if ($elements === null) {
+        return;
+    }
+
+    $items = b24_contracts_all();
+    if (!$items) {
+        return;
+    }
+
+    $deletes = [];
+    $updates = [];
+    foreach ($items as $id => $contract) {
+        if (!is_array($contract)) {
+            continue;
+        }
+        $elementId = (int)($contract['registry_element_id'] ?? 0);
+        if ($elementId <= 0) {
+            continue;
+        }
+        if (!isset($elements[$elementId])) {
+            $deletes[] = (string)$id;
+            continue;
+        }
+        $patch = b24_registry_patch_from_element($contract, $elements[$elementId]);
+        if ($patch) {
+            $updates[(string)$id] = $patch;
+        }
+    }
+
+    if (!$deletes && !$updates) {
+        return;
+    }
+
+    b24_update_json(b24_contracts_file(), static function (array &$data) use ($deletes, $updates) {
+        if (!isset($data['items']) || !is_array($data['items'])) {
+            return true;
+        }
+        foreach ($deletes as $id) {
+            unset($data['items'][$id]);
+        }
+        foreach ($updates as $id => $patch) {
+            if (isset($data['items'][$id]) && is_array($data['items'][$id])) {
+                $data['items'][$id] = array_merge($data['items'][$id], $patch);
+            }
+        }
+        return true;
+    });
+
+    b24_log('registry: синхронизация', [
+        'deleted' => count($deletes),
+        'updated' => count($updates),
+    ]);
 }
 
 function b24_registry_add(array &$ctx, array $contract): int
@@ -509,17 +693,10 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     }
     $description .= 'Компания: ' . $titleCompany . "\n"
         . 'Тип документа: ' . $documentTypeLabel . "\n"
-        . 'Инициатор: ' . (string)$ctx['user_name'] . "\n"
-        . 'Исполнитель: ' . $responsibleName . "\n";
-    if ($accompliceNames) {
-        $description .= 'Соисполнители: ' . implode(', ', $accompliceNames) . "\n";
-    }
-    if ($auditorNames) {
-        $description .= 'Наблюдатели: ' . implode(', ', $auditorNames) . "\n";
-    }
-    $description .= 'Проверяющие: ' . $approverText . "\n";
-    $description .= "\nПорядок: обсудить договор в задаче, затем инициатор прикладывает скан "
-        . 'и нажимает «Согласовано», проверяющий подтверждает «Всё верно».';
+        . 'Инициатор: ' . (string)$ctx['user_name'] . "\n";
+    $description .= "\nПорядок согласования: Согласовать договор в задаче, затем инициатор "
+        . 'в приложении прикладывает скан и нажимает «Согласовать», проверяющий подтверждает, '
+        . 'и после этого задача закрывается.';
 
     // Проверяющего добавляем в задачу соисполнителем: иначе он не увидит
     // вложение со сканом и не сможет закрыть задачу (tasks.task.complete
@@ -650,8 +827,10 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
     $viewerId = (int)$ctx['user_id'];
     $isAdmin = b24_is_admin($viewerId);
 
-    if (!$isAdmin && (int)$contract['initiator_id'] !== $viewerId) {
-        return ['error' => 'Приложить скан может только инициатор договора.'];
+    if (!$isAdmin
+        && (int)$contract['initiator_id'] !== $viewerId
+        && !b24_can_upload_scan($viewerId)) {
+        return ['error' => 'Приложить скан может инициатор, администратор или сотрудник из списка «Кто может прикладывать скан».'];
     }
     if (!in_array((string)$contract['status'], ['discussion', 'rejected'], true)) {
         return ['error' => 'Скан уже приложен или договор завершён.'];
@@ -846,7 +1025,7 @@ function b24_contract_reject(array &$ctx, string $contractId, string $reason): a
 
 function b24_contract_visible(array $contract, int $viewerId, bool $viewAll): bool
 {
-    if ($viewAll) {
+    if ($viewAll || b24_can_upload_scan($viewerId)) {
         return true;
     }
     if ((int)$contract['initiator_id'] === $viewerId
@@ -872,7 +1051,9 @@ function b24_contract_can_confirm(array $contract, int $viewerId, bool $isAdmin)
     if (!in_array((string)$contract['status'], ['discussion', 'rejected'], true)) {
         return false;
     }
-    return $isAdmin || (int)$contract['initiator_id'] === $viewerId;
+    return $isAdmin
+        || (int)$contract['initiator_id'] === $viewerId
+        || b24_can_upload_scan($viewerId);
 }
 
 /**
@@ -952,8 +1133,11 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $actions = [];
 
     if (b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
+        $confirmLabel = (int)($contract['initiator_id'] ?? 0) === $viewerId
+            ? 'Подтвердить согласование'
+            : 'Приложить скан';
         $actions[] = '<button type="button" class="btn-small btn-confirm" data-action="confirm" data-id="'
-            . b24_h($id) . '">Подтвердить согласование</button>';
+            . b24_h($id) . '">' . $confirmLabel . '</button>';
     }
 
     if (b24_contract_can_approve($contract, $viewerId)) {

@@ -179,6 +179,8 @@ function b24_action_contracts(): void
     $isAdmin = b24_is_admin($viewerId);
     $viewAll = b24_can_view_all($viewerId);
 
+    b24_contracts_sync_registry($ctx);
+
     $contracts = b24_contracts_visible_list(b24_contracts_all(), $viewerId, $viewAll);
 
     $pending = 0;
@@ -237,6 +239,7 @@ function b24_action_save_settings(): void
         'default_approvers' => $defaultApprovers,
         'approvers'         => $approvers,
         'view_all'          => b24_ids((string)($_POST['view_all'] ?? '')),
+        'scan_uploaders'    => b24_ids((string)($_POST['scan_uploaders'] ?? '')),
     ]);
 
     if (!$saved) {

@@ -308,9 +308,26 @@ function b24_sanitize_domain(string $domain): string
     return strtolower($domain);
 }
 
-function b24_endpoint(string $domain, int $protocol = 1): string
+/**
+ * Определяет http/https по client_endpoint из установки,
+ * а если его нет — по PROTOCOL, который прислал Битрикс24.
+ */
+function b24_protocol_from_auth(array $auth, string $domain = ''): int
 {
-    $scheme = (string)B24_PORTAL_SCHEME;
+    $endpoint = (string)($auth['client_endpoint'] ?? '');
+    if (stripos($endpoint, 'https://') === 0) {
+        return 1;
+    }
+    if (stripos($endpoint, 'http://') === 0) {
+        return 0;
+    }
+
+    $protocol = (int)($auth['PROTOCOL'] ?? $_POST['PROTOCOL'] ?? $_GET['PROTOCOL'] ?? 1);
+    return $protocol === 0 ? 0 : 1;
+}
+
+function b24_endpoint(string $domain, int $protocol = 1): string
+{    $scheme = (string)B24_PORTAL_SCHEME;
     if ($scheme !== 'http' && $scheme !== 'https') {
         $scheme = $protocol === 0 ? 'http' : 'https';
     }
@@ -1143,6 +1160,27 @@ function b24_can_view_all(int $userId, ?array $settings = null): bool
     return in_array($userId, b24_ids($settings['view_all'] ?? []), true);
 }
 
+/**
+ * Может ли сотрудник приложить скан вместо инициатора.
+ */
+function b24_can_upload_scan(int $userId, ?array $settings = null): bool
+{
+    if ($userId <= 0) {
+        return false;
+    }
+    if (b24_is_admin($userId)) {
+        return true;
+    }
+    static $cached = null;
+    if ($settings === null) {
+        if ($cached === null) {
+            $cached = b24_settings();
+        }
+        $settings = $cached;
+    }
+    return in_array($userId, b24_ids($settings['scan_uploaders'] ?? []), true);
+}
+
 function b24_settings_file(): string
 {
     return b24_storage_dir() . '/settings.json';
@@ -1161,6 +1199,7 @@ function b24_settings(): array
         'default_approvers' => $configuredApprover > 0 ? [['id' => $configuredApprover, 'stage' => 1]] : [],
         'approvers'         => [],
         'view_all'          => b24_ids(B24_VIEW_ALL_IDS),
+        'scan_uploaders'    => b24_ids(B24_SCAN_UPLOADER_IDS),
     ];
 
     $saved = b24_read_json(b24_settings_file());
@@ -1185,6 +1224,9 @@ function b24_settings(): array
         : 0;
     if (isset($saved['view_all'])) {
         $settings['view_all'] = b24_ids($saved['view_all']);
+    }
+    if (isset($saved['scan_uploaders'])) {
+        $settings['scan_uploaders'] = b24_ids($saved['scan_uploaders']);
     }
     if (isset($saved['approvers']) && is_array($saved['approvers'])) {
         $map = [];
@@ -1214,6 +1256,7 @@ function b24_save_settings(array $settings): bool
         'default_approvers' => $defaultApprovers,
         'approvers'         => [],
         'view_all'          => b24_ids($settings['view_all'] ?? []),
+        'scan_uploaders'    => b24_ids($settings['scan_uploaders'] ?? []),
     ];
 
     if (isset($settings['approvers']) && is_array($settings['approvers'])) {

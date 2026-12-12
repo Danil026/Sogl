@@ -206,7 +206,7 @@ function b24_registry_ensure_fields(array &$ctx, int $iblockId, array &$errors):
 /**
  * Записывает storage/config.registry.php.
  */
-function b24_registry_write_config(int $iblockId, array $fieldMap, string $domain): bool
+function b24_registry_write_config(int $iblockId, array $fieldMap, string $domain, int $protocol = 1): bool
 {
     $fields = ['name' => 'NAME'];
     foreach (b24_registry_schema() as $key => $def) {
@@ -215,7 +215,8 @@ function b24_registry_write_config(int $iblockId, array $fieldMap, string $domai
 
     $url = (string)B24_REGISTRY_URL;
     if ($url === '' && $domain !== '') {
-        $url = 'https://' . $domain . '/company/lists/' . $iblockId . '/';
+        $scheme = $protocol === 0 ? 'http' : 'https';
+        $url = $scheme . '://' . $domain . '/company/lists/' . $iblockId . '/';
     }
 
     $formats = (array)B24_REGISTRY_FIELD_FORMAT;
@@ -342,7 +343,7 @@ function b24_registry_ensure(array &$ctx): array
     }
 
     $fieldMap = b24_registry_ensure_fields($ctx, $iblockId, $errors);
-    $written = b24_registry_write_config($iblockId, $fieldMap, (string)($ctx['domain'] ?? ''));
+    $written = b24_registry_write_config($iblockId, $fieldMap, (string)($ctx['domain'] ?? ''), (int)($ctx['protocol'] ?? 1));
 
     b24_log('registry: проверен', [
         'iblock'  => $iblockId,
@@ -353,7 +354,8 @@ function b24_registry_ensure(array &$ctx): array
 
     $url = (string)B24_REGISTRY_URL;
     if ($url === '' && (string)($ctx['domain'] ?? '') !== '') {
-        $url = 'https://' . $ctx['domain'] . '/company/lists/' . $iblockId . '/';
+        $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
+        $url = $scheme . '://' . $ctx['domain'] . '/company/lists/' . $iblockId . '/';
     }
 
     return [

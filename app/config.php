@@ -143,6 +143,18 @@ if (!defined('B24_VIEW_ALL_IDS')) {
     );
 }
 
+/* Кто может приложить скан вместо инициатора (например, если он уволился).
+ * Список задаётся в админке; здесь — начальное значение. */
+if (!defined('B24_SCAN_UPLOADER_IDS')) {
+    $b24ScanUploaderEnv = getenv('B24_SCAN_UPLOADER_IDS');
+    define(
+        'B24_SCAN_UPLOADER_IDS',
+        $b24ScanUploaderEnv !== false && trim($b24ScanUploaderEnv) !== ''
+            ? array_values(array_filter(array_map('intval', explode(',', $b24ScanUploaderEnv))))
+            : []
+    );
+}
+
 /* ------------------------------------------------------------------
  * 5.2. Типы документов
  * ------------------------------------------------------------------

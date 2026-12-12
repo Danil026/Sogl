@@ -38,6 +38,7 @@ if ($event === 'ONAPPINSTALL') {
     $domain = b24_sanitize_domain((string)($auth['domain'] ?? ''));
     $appToken = (string)($auth['application_token'] ?? '');
     $memberId = (string)($auth['member_id'] ?? '');
+    $protocol = b24_protocol_from_auth($auth, $domain);
 
     if ($domain === '' || empty($auth['access_token'])) {
         b24_log('install: в ONAPPINSTALL нет domain или access_token', ['keys' => array_keys($auth)]);
@@ -62,7 +63,7 @@ if ($event === 'ONAPPINSTALL') {
 
     // Необязательная проверка токена методом app.info (см. config.php).
     if (defined('B24_VERIFY_INSTALL') && B24_VERIFY_INSTALL) {
-        $verify = b24_http(b24_endpoint($domain, 1) . 'app.info', ['auth' => (string)$auth['access_token']]);
+        $verify = b24_http(b24_endpoint($domain, $protocol) . 'app.info', ['auth' => (string)$auth['access_token']]);
         $code = is_array($verify['json']) ? (string)($verify['json']['result']['CODE'] ?? '') : '';
         if ($code === '' || $code !== (string)B24_CLIENT_ID) {
             b24_log('install: app.info не подтвердил приложение', ['code' => $code]);
@@ -77,7 +78,7 @@ if ($event === 'ONAPPINSTALL') {
         'domain'            => $domain,
         'member_id'         => $memberId,
         'application_token' => $appToken,
-        'client_endpoint'   => b24_endpoint($domain, 1),
+        'client_endpoint'   => b24_endpoint($domain, $protocol),
         'installed_at'      => (string)($portal['installed_at'] ?? date('c')),
         'updated_at'        => date('c'),
     ]);
@@ -94,11 +95,11 @@ if ($event === 'ONAPPINSTALL') {
 
     // Сервисный токен: им приложение пишет строки реестра, чтобы
     // сотрудникам не выдавать доступ к списку.
-    b24_save_service_auth($auth, $domain, 1);
+    b24_save_service_auth($auth, $domain, $protocol);
 
     // Создаём (или находим) реестр договоров и пишем его ID в конфиг.
     // Ошибка реестра не должна ломать установку приложения.
-    $registryCtx = b24_registry_ctx_from_auth($auth, $domain, 1);
+    $registryCtx = b24_registry_ctx_from_auth($auth, $domain, $protocol);
     $registry = b24_registry_ensure($registryCtx);
     b24_log('install: реестр', [
         'ok'      => !empty($registry['ok']) ? 1 : 0,
