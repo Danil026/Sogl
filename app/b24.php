@@ -520,6 +520,38 @@ function b24_service_ctx(): ?array
     return $ctx;
 }
 
+function b24_service_call(array &$ctx, string $method, array $params): array
+{
+    $service = b24_service_ctx();
+    if ($service !== null) {
+        $result = b24_call($service, $method, $params);
+        b24_save_service_ctx($service);
+        return $result;
+    }
+    return b24_call($ctx, $method, $params);
+}
+
+/**
+ * Сначала пробуем от имени сотрудника (у него есть право «Добавление»
+ * в общей папке), при отказе — сервисным токеном установщика.
+ */
+function b24_user_or_service_call(array &$ctx, string $method, array $params): array
+{
+    $result = b24_call($ctx, $method, $params);
+    if (!isset($result['error'])) {
+        return $result;
+    }
+
+    $service = b24_service_ctx();
+    if ($service === null) {
+        return $result;
+    }
+
+    $fallback = b24_call($service, $method, $params);
+    b24_save_service_ctx($service);
+    return $fallback;
+}
+
 /* ---------- Токен страницы (вместо cookie-сессии) ----------
  * Cookie в iframe блокируются частью браузеров (Safari, режимы
  * «без сторонних cookie»), поэтому токены не привязываем к сессии PHP.
@@ -1321,6 +1353,131 @@ function b24_disk_cache_file(array $ctx): string
     return b24_storage_dir('cache') . '/disk-' . $key . '.json';
 }
 
+/* ---------- Общая папка для сканов ----------
+ * Создаётся при установке на «Общем диске». Всем сотрудникам выдаётся
+ * право «Добавление» (можно загрузить скан, но нельзя удалять папку/чужие файлы).
+ */
+
+function b24_scan_config_file(): string
+{
+    return b24_storage_dir() . '/config.scan.php';
+}
+
+function b24_scan_write_config(int $folderId): void
+{
+    $folderId = max(0, $folderId);
+    $content = "<?php\n"
+        . "// Создано install.php. Не редактируйте вручную.\n"
+        . "if (!defined('B24_SCAN_FOLDER_ID')) {\n"
+        . "    define('B24_SCAN_FOLDER_ID', " . $folderId . ");\n"
+        . "}\n";
+    @file_put_contents(b24_scan_config_file(), $content, LOCK_EX);
+}
+
+function b24_scan_folder_exists(array &$ctx, int $folderId): bool
+{
+    if ($folderId <= 0) {
+        return false;
+    }
+    $res = b24_call($ctx, 'disk.folder.get', ['id' => $folderId]);
+    return !isset($res['error']) && (int)($res['result']['ID'] ?? 0) > 0;
+}
+
+function b24_disk_add_task_id(array &$ctx): int
+{
+    $res = b24_call($ctx, 'disk.rights.getTasks', []);
+    if (isset($res['error'])) {
+        return 0;
+    }
+    foreach ((array)($res['result'] ?? []) as $task) {
+        if ((string)($task['NAME'] ?? '') === 'disk_access_add') {
+            return (int)($task['ID'] ?? 0);
+        }
+    }
+    return 0;
+}
+
+/**
+ * Находит или создаёт общую папку сканов. Возвращает ID папки или 0.
+ */
+function b24_scan_ensure_folder(array &$ctx, bool $force = false): int
+{
+    $folderId = (int)B24_SCAN_FOLDER_ID;
+    if (!$force && $folderId > 0 && b24_scan_folder_exists($ctx, $folderId)) {
+        return $folderId;
+    }
+
+    $res = b24_call($ctx, 'disk.storage.getlist', []);
+    if (isset($res['error'])) {
+        b24_log('disk.storage.getlist: ошибка', ['error' => (string)$res['error']]);
+        return 0;
+    }
+
+    $storages = is_array($res['result'] ?? null) ? $res['result'] : [];
+    $storageId = 0;
+    $fallbackId = 0;
+    foreach ($storages as $storage) {
+        $id = (int)($storage['ID'] ?? 0);
+        if ($id <= 0) {
+            continue;
+        }
+        if ($fallbackId === 0) {
+            $fallbackId = $id;
+        }
+        $entityType = strtolower((string)($storage['ENTITY_TYPE'] ?? ''));
+        $storageName = (string)($storage['NAME'] ?? '');
+        if ($entityType === 'common'
+            || strpos($storageName, 'Общ') !== false
+            || stripos($storageName, 'common') !== false) {
+            $storageId = $id;
+            break;
+        }
+    }
+    if ($storageId === 0) {
+        $storageId = $fallbackId;
+    }
+    if ($storageId <= 0) {
+        return 0;
+    }
+
+    // Папка уже могла быть создана ранее — ищем по имени в корне.
+    $res = b24_call($ctx, 'disk.storage.getchildren', ['id' => $storageId]);
+    if (!isset($res['error'])) {
+        foreach ((array)($res['result'] ?? []) as $item) {
+            if ((string)($item['NAME'] ?? '') === (string)B24_SCAN_FOLDER_NAME
+                && (int)($item['ID'] ?? 0) > 0) {
+                $foundId = (int)$item['ID'];
+                b24_scan_write_config($foundId);
+                return $foundId;
+            }
+        }
+    }
+
+    $addTaskId = b24_disk_add_task_id($ctx);
+    $rights = $addTaskId > 0
+        ? [['ACCESS_CODE' => '*', 'TASK_ID' => $addTaskId]]
+        : [];
+
+    $res = b24_call($ctx, 'disk.storage.addFolder', [
+        'id'      => $storageId,
+        'data'    => ['NAME' => (string)B24_SCAN_FOLDER_NAME],
+        'rights'  => $rights,
+    ]);
+    if (isset($res['error'])) {
+        b24_log('disk.storage.addFolder: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+        return 0;
+    }
+
+    $folderId = (int)($res['result']['ID'] ?? 0);
+    if ($folderId > 0) {
+        b24_scan_write_config($folderId);
+    }
+    return $folderId;
+}
+
 /**
  * ID хранилища на Диске сотрудника (для загрузки скана).
  */
@@ -1364,8 +1521,9 @@ function b24_disk_storage_id(array &$ctx): int
  */
 function b24_upload_scan(array &$ctx, string $tmpPath, string $fileName): array
 {
-    $storageId = b24_disk_storage_id($ctx);
-    if ($storageId <= 0) {
+    $folderId = (int)B24_SCAN_FOLDER_ID;
+    $storageId = $folderId > 0 ? 0 : b24_disk_storage_id($ctx);
+    if ($folderId <= 0 && $storageId <= 0) {
         return ['file' => 0, 'url' => '', 'name' => '', 'error' => 'Нет доступа к Диску. Приложению нужен скоуп disk.'];
     }
 
@@ -1374,15 +1532,26 @@ function b24_upload_scan(array &$ctx, string $tmpPath, string $fileName): array
         return ['file' => 0, 'url' => '', 'name' => '', 'error' => 'Не удалось прочитать загруженный файл.'];
     }
 
-    $res = b24_call($ctx, 'disk.storage.uploadFile', [
-        'id'                 => $storageId,
-        'data'               => ['NAME' => $fileName],
-        'fileContent'        => [$fileName, base64_encode($content)],
-        'generateUniqueName' => true,
-    ]);
+    if ($folderId > 0) {
+        $res = b24_user_or_service_call($ctx, 'disk.folder.uploadfile', [
+            'id'                 => $folderId,
+            'data'               => ['NAME' => $fileName],
+            'fileContent'        => [$fileName, base64_encode($content)],
+            'generateUniqueName' => true,
+        ]);
+        $method = 'disk.folder.uploadfile';
+    } else {
+        $res = b24_user_or_service_call($ctx, 'disk.storage.uploadFile', [
+            'id'                 => $storageId,
+            'data'               => ['NAME' => $fileName],
+            'fileContent'        => [$fileName, base64_encode($content)],
+            'generateUniqueName' => true,
+        ]);
+        $method = 'disk.storage.uploadFile';
+    }
 
     if (isset($res['error'])) {
-        b24_log('disk.storage.uploadFile: ошибка', [
+        b24_log($method . ': ошибка', [
             'error' => (string)$res['error'],
             'desc'  => b24_clean($res['error_description'] ?? ''),
         ]);
@@ -1408,7 +1577,7 @@ function b24_upload_scan(array &$ctx, string $tmpPath, string $fileName): array
  */
 function b24_attach_scan(array &$ctx, int $taskId, int $fileId): ?string
 {
-    $res = b24_call($ctx, 'tasks.task.files.attach', [
+    $res = b24_user_or_service_call($ctx, 'tasks.task.files.attach', [
         'taskId' => $taskId,
         'fileId' => $fileId,
     ]);

@@ -108,6 +108,10 @@ if ($event === 'ONAPPINSTALL') {
         'errors'  => implode('; ', (array)($registry['errors'] ?? [])),
     ]);
 
+    // Общая папка для сканов: все могут добавлять, удалять — нет.
+    $scanFolderId = b24_scan_ensure_folder($registryCtx);
+    b24_log('install: папка сканов', ['folder' => $scanFolderId]);
+
     // Ответ должен быть коротким и без HTML.
     header('Content-Type: text/plain; charset=utf-8');
     echo 'OK';
@@ -146,6 +150,7 @@ if ($frame !== null) {
         'key'           => '',
     ];
     $registry = b24_registry_ensure($registryCtx);
+    $scanFolderId = b24_scan_ensure_folder($registryCtx);
 
     b24_page_head('Установка приложения');
     ?>
@@ -160,6 +165,16 @@ if ($frame !== null) {
     <?php elseif (!empty($registry['errors'])): ?>
         <p class="muted small" style="color:#a12626">
             Реестр не создан: <?= b24_h(implode('; ', (array)$registry['errors'])) ?>
+        </p>
+    <?php endif; ?>
+    <?php if ($scanFolderId > 0): ?>
+        <p class="muted small">
+            Сканы: общая папка «<?= b24_h(B24_SCAN_FOLDER_NAME) ?>» #<?= (int)$scanFolderId ?>
+            (все могут добавлять, удалять — нет).
+        </p>
+    <?php else: ?>
+        <p class="muted small" style="color:#a12626">
+            Общая папка для сканов не создана. Проверьте права на Диск.
         </p>
     <?php endif; ?>
     <p id="status">Сообщаем Битрикс24, что установка завершена…</p>

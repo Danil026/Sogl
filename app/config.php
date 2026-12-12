@@ -62,6 +62,11 @@ if (is_file($b24GeneratedRegistryConfig)) {
     require $b24GeneratedRegistryConfig;
 }
 
+$b24GeneratedScanConfig = rtrim((string)B24_STORAGE_DIR, "/\\") . '/config.scan.php';
+if (is_file($b24GeneratedScanConfig)) {
+    require $b24GeneratedScanConfig;
+}
+
 /* ------------------------------------------------------------------
  * 3. Администраторы приложения
  * ------------------------------------------------------------------
@@ -259,6 +264,13 @@ if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
  * ------------------------------------------------------------------ */
 if (!defined('B24_SCAN_MAX_MB')) {
     define('B24_SCAN_MAX_MB', 10); // максимальный размер скана договора
+}
+if (!defined('B24_SCAN_FOLDER_ID')) {
+    $b24ScanFolderEnv = getenv('B24_SCAN_FOLDER_ID');
+    define('B24_SCAN_FOLDER_ID', $b24ScanFolderEnv !== false ? (int)$b24ScanFolderEnv : 0);
+}
+if (!defined('B24_SCAN_FOLDER_NAME')) {
+    define('B24_SCAN_FOLDER_NAME', 'Сканы договоров');
 }
 if (!defined('B24_APP_VERSION')) {
     define('B24_APP_VERSION', '3.1');
