@@ -799,7 +799,7 @@ header('Cache-Control: no-store');
         <?php endif; ?>
         · версия <?= b24_h(B24_APP_VERSION) ?>
         <?php if ($isAdmin): ?>
-            · <a href="diagnose.php" target="_blank" rel="noopener">диагностика</a>
+            · <a href="diagnose.php?page_token=<?= b24_h($pageToken) ?>" target="_blank" rel="noopener">диагностика</a>
         <?php endif; ?>
     </div>
 </div>

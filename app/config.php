@@ -72,6 +72,11 @@ if (is_file($b24GeneratedPortalConfig)) {
     require $b24GeneratedPortalConfig;
 }
 
+$b24GeneratedCrmConfig = rtrim((string)B24_STORAGE_DIR, "/\\") . '/config.crm.php';
+if (is_file($b24GeneratedCrmConfig)) {
+    require $b24GeneratedCrmConfig;
+}
+
 /* ------------------------------------------------------------------
  * 3. Администраторы приложения
  * ------------------------------------------------------------------
@@ -263,6 +268,7 @@ if (!defined('B24_REGISTRY_FIELDS')) {
         'company_crm'  => '', // например PROPERTY_101
         'company_text' => '', // например PROPERTY_102
         'document_type' => '', // например PROPERTY_111
+        'contract_json' => '', // например PROPERTY_112 (служебные данные)
         'initiator'    => '', // например PROPERTY_103
         'responsible'  => '', // например PROPERTY_104
         'auditors'     => '', // например PROPERTY_105
@@ -278,6 +284,7 @@ if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
         'company_crm'  => 'crm',
         'company_text' => 'text',
         'document_type' => 'text',
+        'contract_json' => 'text',
         'initiator'    => 'user',
         'responsible'  => 'user',
         'auditors'     => 'text',
@@ -287,6 +294,12 @@ if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
         'approver'     => 'text',
         'scan'         => 'url',
     ]);
+}
+/* Формат значения «Компания CRM»: prefix (CO_123) или id (123).
+ * Пусто — подбирается автоматически при первой записи. */
+if (!defined('B24_REGISTRY_CRM_MODE')) {
+    $b24RegistryCrmModeEnv = getenv('B24_REGISTRY_CRM_MODE');
+    define('B24_REGISTRY_CRM_MODE', $b24RegistryCrmModeEnv ? trim($b24RegistryCrmModeEnv) : '');
 }
 
 /* ------------------------------------------------------------------

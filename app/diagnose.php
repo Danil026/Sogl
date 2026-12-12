@@ -13,11 +13,17 @@ require_once __DIR__ . '/b24.php';
 require_once __DIR__ . '/contracts.php';
 
 /* Диагностика — только администраторам приложения. */
-$diagFrame = b24_frame_auth();
+$diagPageToken = (string)($_GET['page_token'] ?? '');
 $diagUserId = 0;
-if ($diagFrame !== null) {
-    $diagBoot = b24_bootstrap_user($diagFrame);
-    $diagUserId = (int)($diagBoot['ctx']['user_id'] ?? 0);
+if ($diagPageToken !== '') {
+    $diagCtx = b24_page_ctx($diagPageToken);
+    $diagUserId = (int)($diagCtx['user_id'] ?? 0);
+} else {
+    $diagFrame = b24_frame_auth();
+    if ($diagFrame !== null) {
+        $diagBoot = b24_bootstrap_user($diagFrame);
+        $diagUserId = (int)($diagBoot['ctx']['user_id'] ?? 0);
+    }
 }
 if ($diagUserId <= 0 || !b24_is_admin($diagUserId)) {
     b24_page_error(403, 'Диагностика доступна только администратору', 'Откройте приложение из Битрикс24 под администратором приложения.');

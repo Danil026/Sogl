@@ -1762,7 +1762,19 @@ function b24_complete_task(array &$ctx, int $taskId): void
     }
 }
 
-/* ==================================================================
+function b24_delete_task(array &$ctx, int $taskId): void
+{
+    if ($taskId <= 0) {
+        return;
+    }
+    $res = b24_call($ctx, 'tasks.task.delete', ['taskId' => $taskId]);
+    if (isset($res['error'])) {
+        b24_log('tasks.task.delete: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+    }
+}/* ==================================================================
  * Контекст сотрудника по токену страницы
  * ================================================================== */
 

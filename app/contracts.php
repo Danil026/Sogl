@@ -173,13 +173,153 @@ function b24_contracts_file(): string
 }
 
 /**
+ * Договор из строки реестра. Все рабочие поля (стадии, история, срок)
+ * лежат в служебном поле CONTRACT_JSON — реестр является единственным
+ * хранилищем, локального contracts.json больше нет.
+ */
+function b24_contract_from_element(array $element): ?array
+{
+    $elementId = (int)($element['ID'] ?? 0);
+    if ($elementId <= 0) {
+        return null;
+    }
+
+    $fields = is_array($element['FIELDS'] ?? null) ? $element['FIELDS'] : $element;
+    $contract = [];
+
+    $jsonProperty = (string)(B24_REGISTRY_FIELDS['contract_json'] ?? '');
+    if ($jsonProperty !== '' && isset($fields[$jsonProperty]) && is_string($fields[$jsonProperty])) {
+        $decoded = json_decode($fields[$jsonProperty], true);
+        if (is_array($decoded)) {
+            $contract = $decoded;
+        }
+    }
+
+    $read = static function (string $key) use ($fields): string {
+        $property = (string)(B24_REGISTRY_FIELDS[$key] ?? '');
+        if ($property === '') {
+            return '';
+        }
+        $value = $fields[$property] ?? '';
+        return is_scalar($value) ? trim((string)$value) : '';
+    };
+
+    if (!$contract) {
+        $statusMap = [
+            'Обсуждение'  => 'discussion',
+            'На проверке' => 'on_review',
+            'Согласовано' => 'approved',
+            'Возвращено'  => 'rejected',
+        ];
+        $statusLabel = $read('status');
+        $contract = [
+            'id'            => (string)$elementId,
+            'company'       => $read('company_text'),
+            'company_id'    => 0,
+            'document_type' => '',
+            'status'        => $statusMap[$statusLabel] ?? 'discussion',
+            'created_at'    => $read('created'),
+            'scan_url'      => $read('scan'),
+            'approvers'     => [],
+            'approvals'     => [],
+            'history'       => [],
+        ];
+        if (preg_match('~^CO_(\d+)$~', $read('company_crm'), $match)) {
+            $contract['company_id'] = (int)$match[1];
+        }
+        $typeLabel = $read('document_type');
+        if ($typeLabel !== '') {
+            $typeKey = array_search($typeLabel, (array)B24_DOCUMENT_TYPES, true);
+            if ($typeKey !== false) {
+                $contract['document_type'] = (string)$typeKey;
+                $contract['document_type_label'] = $typeLabel;
+            }
+        }
+        $taskLink = $read('task');
+        if ($taskLink !== '') {
+            $contract['task_link'] = $taskLink;
+            if (preg_match('~/tasks/task/view/(\d+)/~', $taskLink, $match)) {
+                $contract['task_id'] = (int)$match[1];
+            }
+        }
+    }
+
+    $contract['registry_element_id'] = $elementId;
+    if (empty($contract['id'])) {
+        $contract['id'] = (string)$elementId;
+    }
+
+    return $contract;
+}
+
+/**
+ * Однократный перенос старого локального файла в реестр.
+ */
+function b24_contracts_migrate_local(): void
+{
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+
+    $file = b24_contracts_file();
+    if (!is_file($file) || !b24_registry_enabled()) {
+        return;
+    }
+
+    $data = b24_read_json($file);
+    $items = is_array($data['items'] ?? null) ? $data['items'] : [];
+    if (!$items) {
+        @unlink($file);
+        return;
+    }
+
+    $ctx = [];
+    $failed = 0;
+    foreach ($items as $contract) {
+        if (!is_array($contract) || (int)($contract['registry_element_id'] ?? 0) > 0) {
+            continue;
+        }
+        $added = b24_registry_add($ctx, $contract);
+        if ((int)($added['id'] ?? 0) > 0) {
+            $contract['registry_element_id'] = (int)$added['id'];
+            b24_registry_update($ctx, $contract);
+        } else {
+            $failed++;
+        }
+    }
+
+    if ($failed === 0) {
+        @rename($file, $file . '.migrated');
+    }
+}
+
+/**
  * @return array<string, array>
  */
 function b24_contracts_all(): array
 {
-    $data = b24_read_json(b24_contracts_file());
-    $items = is_array($data['items'] ?? null) ? $data['items'] : [];
-    return is_array($items) ? $items : [];
+    if (!b24_registry_enabled()) {
+        return [];
+    }
+
+    b24_contracts_migrate_local();
+
+    $ctx = [];
+    $elements = b24_registry_fetch($ctx);
+    if ($elements === null) {
+        return [];
+    }
+
+    $items = [];
+    foreach ($elements as $element) {
+        $contract = b24_contract_from_element($element);
+        if ($contract !== null) {
+            $items[(string)$contract['id']] = $contract;
+        }
+    }
+    return $items;
 }
 
 function b24_contract_get(string $id): ?array
@@ -191,15 +331,8 @@ function b24_contract_get(string $id): ?array
 
 function b24_contract_save(array $contract): bool
 {
-    $result = b24_update_json(b24_contracts_file(), function (array &$data) use ($contract) {
-        if (!isset($data['items']) || !is_array($data['items'])) {
-            $data['items'] = [];
-        }
-        $data['items'][(string)$contract['id']] = $contract;
-        return true;
-    });
-
-    return $result === true;
+    // Всё уже сохранено в реестре (b24_registry_add/update).
+    return true;
 }
 
 /* ==================================================================
@@ -229,6 +362,32 @@ function b24_registry_url(string $domain, int $protocol = 1): string
 /**
  * Значения полей элемента списка по данным договора.
  */
+function b24_registry_crm_value(int $companyId, string $mode = '')
+{
+    $mode = $mode !== '' ? $mode : (string)B24_REGISTRY_CRM_MODE;
+    if ($mode === 'id') {
+        return (string)$companyId;
+    }
+    if ($mode === 'prefix_array') {
+        return ['CO_' . $companyId];
+    }
+    if ($mode === 'id_array') {
+        return [(string)$companyId];
+    }
+    return 'CO_' . $companyId;
+}
+
+function b24_registry_write_crm_mode(string $mode): void
+{
+    $mode = in_array($mode, ['prefix', 'id', 'prefix_array', 'id_array'], true) ? $mode : 'prefix';
+    $content = "<?php\n"
+        . "// Создано автоматически: подходящий формат «Компания CRM».\n"
+        . "if (!defined('B24_REGISTRY_CRM_MODE')) {\n"
+        . "    define('B24_REGISTRY_CRM_MODE', " . var_export($mode, true) . ");\n"
+        . "}\n";
+    @file_put_contents(b24_storage_dir() . '/config.crm.php', $content, LOCK_EX);
+}
+
 function b24_registry_payload(array $contract): array
 {
     $fields = [];
@@ -248,7 +407,7 @@ function b24_registry_payload(array $contract): array
             case 'company_crm':
                 $companyId = (int)($contract['company_id'] ?? 0);
                 $value = ($companyId > 0 && strtolower(trim((string)B24_COMPANY_SOURCE)) === 'crm')
-                    ? 'CO_' . $companyId
+                    ? b24_registry_crm_value($companyId)
                     : '';
                 break;
 
@@ -259,6 +418,13 @@ function b24_registry_payload(array $contract): array
 
             case 'document_type':
                 $value = (string)($contract['document_type_label'] ?? '');
+                break;
+
+            case 'contract_json':
+                $value = json_encode($contract, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                if (!is_string($value)) {
+                    $value = '';
+                }
                 break;
 
             case 'initiator':
@@ -346,36 +512,51 @@ function b24_registry_fetch(array &$ctx): ?array
         return null;
     }
 
-    $res = b24_registry_call($ctx, 'lists.element.get', [
-        'IBLOCK_TYPE_ID' => (string)B24_REGISTRY_IBLOCK_TYPE,
-        'IBLOCK_ID'      => (int)B24_REGISTRY_IBLOCK_ID,
-    ]);
-    if (isset($res['error'])) {
-        b24_log('lists.element.get: ошибка', [
-            'error' => (string)$res['error'],
-            'desc'  => b24_clean($res['error_description'] ?? ''),
-        ]);
-        return null;
-    }
-
-    $result = $res['result'] ?? null;
-    if (is_array($result) && isset($result['elements']) && is_array($result['elements'])) {
-        $result = $result['elements'];
-    }
-    if (!is_array($result)) {
-        return null;
-    }
-
     $byId = [];
-    foreach ($result as $element) {
-        if (!is_array($element)) {
-            continue;
+    $start = 0;
+    $guard = 0;
+
+    do {
+        $params = [
+            'IBLOCK_TYPE_ID' => (string)B24_REGISTRY_IBLOCK_TYPE,
+            'IBLOCK_ID'      => (int)B24_REGISTRY_IBLOCK_ID,
+        ];
+        if ($start > 0) {
+            $params['start'] = $start;
         }
-        $elementId = (int)($element['ID'] ?? 0);
-        if ($elementId > 0) {
-            $byId[$elementId] = $element;
+
+        $res = b24_registry_call($ctx, 'lists.element.get', $params);
+        if (isset($res['error'])) {
+            b24_log('lists.element.get: ошибка', [
+                'error' => (string)$res['error'],
+                'desc'  => b24_clean($res['error_description'] ?? ''),
+            ]);
+            return null;
         }
-    }
+
+        $result = $res['result'] ?? null;
+        if (is_array($result) && isset($result['elements']) && is_array($result['elements'])) {
+            $result = $result['elements'];
+        }
+        if (!is_array($result)) {
+            return $byId ?: null;
+        }
+
+        foreach ($result as $element) {
+            if (!is_array($element)) {
+                continue;
+            }
+            $elementId = (int)($element['ID'] ?? 0);
+            if ($elementId > 0) {
+                $byId[$elementId] = $element;
+            }
+        }
+
+        $next = $res['next'] ?? null;
+        $start = is_numeric($next) ? (int)$next : 0;
+        $guard++;
+    } while ($start > 0 && $guard < 100);
+
     return $byId;
 }
 
@@ -453,65 +634,7 @@ function b24_registry_patch_from_element(array $contract, array $element): array
  */
 function b24_contracts_sync_registry(array &$ctx): void
 {
-    static $done = false;
-    if ($done || !b24_registry_enabled()) {
-        return;
-    }
-    $done = true;
-
-    $elements = b24_registry_fetch($ctx);
-    if ($elements === null) {
-        return;
-    }
-
-    $items = b24_contracts_all();
-    if (!$items) {
-        return;
-    }
-
-    $deletes = [];
-    $updates = [];
-    foreach ($items as $id => $contract) {
-        if (!is_array($contract)) {
-            continue;
-        }
-        $elementId = (int)($contract['registry_element_id'] ?? 0);
-        if ($elementId <= 0) {
-            continue;
-        }
-        if (!isset($elements[$elementId])) {
-            $deletes[] = (string)$id;
-            continue;
-        }
-        $patch = b24_registry_patch_from_element($contract, $elements[$elementId]);
-        if ($patch) {
-            $updates[(string)$id] = $patch;
-        }
-    }
-
-    if (!$deletes && !$updates) {
-        return;
-    }
-
-    b24_update_json(b24_contracts_file(), static function (array &$data) use ($deletes, $updates) {
-        if (!isset($data['items']) || !is_array($data['items'])) {
-            return true;
-        }
-        foreach ($deletes as $id) {
-            unset($data['items'][$id]);
-        }
-        foreach ($updates as $id => $patch) {
-            if (isset($data['items'][$id]) && is_array($data['items'][$id])) {
-                $data['items'][$id] = array_merge($data['items'][$id], $patch);
-            }
-        }
-        return true;
-    });
-
-    b24_log('registry: синхронизация', [
-        'deleted' => count($deletes),
-        'updated' => count($updates),
-    ]);
+    // Реестр — единственное хранилище, синхронизировать больше нечего.
 }
 
 function b24_registry_add(array &$ctx, array $contract): array
@@ -522,25 +645,51 @@ function b24_registry_add(array &$ctx, array $contract): array
     }
 
     $payload = b24_registry_payload($contract);
+    $companyId = (int)($contract['company_id'] ?? 0);
     b24_log('registry: добавляю строку', [
-        'iblock'  => (int)B24_REGISTRY_IBLOCK_ID,
-        'company' => (string)($contract['company'] ?? ''),
-        'fields'  => array_keys($payload),
+        'iblock'       => (int)B24_REGISTRY_IBLOCK_ID,
+        'company'      => (string)($contract['company'] ?? ''),
+        'company_crm'  => $payload['company_crm'] ?? '',
+        'fields'       => array_keys($payload),
     ]);
 
-    $res = b24_registry_call($ctx, 'lists.element.add', [
+    $params = [
         'IBLOCK_TYPE_ID' => (string)B24_REGISTRY_IBLOCK_TYPE,
         'IBLOCK_ID'      => (int)B24_REGISTRY_IBLOCK_ID,
         'ELEMENT_CODE'   => 'contract_' . substr((string)$contract['id'], 0, 40),
         'FIELDS'         => $payload,
-    ]);
+    ];
+    $res = b24_registry_call($ctx, 'lists.element.add', $params);
+
+    // Разные порталы ждут «Компания CRM» либо с префиксом CO_, либо числом.
+    if (isset($res['error']) && (string)$res['error'] === 'ERROR_ELEMENT_FIELD_VALUE'
+        && $companyId > 0 && (string)($params['FIELDS']['company_crm'] ?? '') !== '') {
+        $desc = (string)($res['error_description'] ?? '');
+        if (stripos($desc, 'Компания CRM') !== false || stripos($desc, 'company_crm') !== false) {
+            $currentMode = (string)B24_REGISTRY_CRM_MODE !== '' ? (string)B24_REGISTRY_CRM_MODE : 'prefix';
+            foreach (['prefix', 'id', 'prefix_array', 'id_array'] as $mode) {
+                if ($mode === $currentMode) {
+                    continue;
+                }
+                $params['FIELDS']['company_crm'] = b24_registry_crm_value($companyId, $mode);
+                $try = b24_registry_call($ctx, 'lists.element.add', $params);
+                if (!isset($try['error'])) {
+                    $res = $try;
+                    b24_registry_write_crm_mode($mode);
+                    b24_log('registry: формат «Компания CRM»', ['mode' => $mode]);
+                    break;
+                }
+            }
+        }
+    }
 
     if (isset($res['error'])) {
         b24_log('lists.element.add: ошибка', [
-            'error'  => (string)$res['error'],
-            'desc'   => b24_clean($res['error_description'] ?? ''),
-            'iblock' => (int)B24_REGISTRY_IBLOCK_ID,
-            'fields' => array_keys($payload),
+            'error'       => (string)$res['error'],
+            'desc'        => b24_clean($res['error_description'] ?? ''),
+            'iblock'      => (int)B24_REGISTRY_IBLOCK_ID,
+            'company_crm' => $params['FIELDS']['company_crm'] ?? '',
+            'fields'      => array_keys($payload),
         ]);
         return ['id' => 0, 'error' => b24_error_hint($res)];
     }
@@ -566,24 +715,70 @@ function b24_registry_update(array &$ctx, array $contract): void
         return;
     }
 
-    $res = b24_registry_call($ctx, 'lists.element.update', [
+    $payload = b24_registry_payload($contract);
+    $companyId = (int)($contract['company_id'] ?? 0);
+    $params = [
         'IBLOCK_TYPE_ID' => (string)B24_REGISTRY_IBLOCK_TYPE,
         'IBLOCK_ID'      => (int)B24_REGISTRY_IBLOCK_ID,
         'ELEMENT_ID'     => $elementId,
-        'FIELDS'         => b24_registry_payload($contract),
-    ]);
+        'FIELDS'         => $payload,
+    ];
+    $res = b24_registry_call($ctx, 'lists.element.update', $params);
+
+    if (isset($res['error']) && (string)$res['error'] === 'ERROR_ELEMENT_FIELD_VALUE'
+        && $companyId > 0 && (string)($params['FIELDS']['company_crm'] ?? '') !== '') {
+        $desc = (string)($res['error_description'] ?? '');
+        if (stripos($desc, 'Компания CRM') !== false || stripos($desc, 'company_crm') !== false) {
+            $currentMode = (string)B24_REGISTRY_CRM_MODE !== '' ? (string)B24_REGISTRY_CRM_MODE : 'prefix';
+            foreach (['prefix', 'id', 'prefix_array', 'id_array'] as $mode) {
+                if ($mode === $currentMode) {
+                    continue;
+                }
+                $params['FIELDS']['company_crm'] = b24_registry_crm_value($companyId, $mode);
+                $try = b24_registry_call($ctx, 'lists.element.update', $params);
+                if (!isset($try['error'])) {
+                    $res = $try;
+                    b24_registry_write_crm_mode($mode);
+                    b24_log('registry: формат «Компания CRM»', ['mode' => $mode]);
+                    break;
+                }
+            }
+        }
+    }
 
     if (isset($res['error'])) {
         b24_log('lists.element.update: ошибка', [
-            'error'   => (string)$res['error'],
-            'desc'    => b24_clean($res['error_description'] ?? ''),
-            'element' => $elementId,
+            'error'       => (string)$res['error'],
+            'desc'        => b24_clean($res['error_description'] ?? ''),
+            'element'     => $elementId,
+            'company_crm' => $params['FIELDS']['company_crm'] ?? '',
         ]);
     } else {
         b24_log('registry: строка обновлена', [
             'element' => $elementId,
             'status'  => (string)($contract['status'] ?? ''),
         ]);
+    }
+}
+
+function b24_registry_delete(array &$ctx, int $elementId): void
+{
+    if (!b24_registry_enabled() || $elementId <= 0) {
+        return;
+    }
+    $res = b24_registry_call($ctx, 'lists.element.delete', [
+        'IBLOCK_TYPE_ID' => (string)B24_REGISTRY_IBLOCK_TYPE,
+        'IBLOCK_ID'      => (int)B24_REGISTRY_IBLOCK_ID,
+        'ELEMENT_ID'     => $elementId,
+    ]);
+    if (isset($res['error'])) {
+        b24_log('lists.element.delete: ошибка', [
+            'error'   => (string)$res['error'],
+            'desc'    => b24_clean($res['error_description'] ?? ''),
+            'element' => $elementId,
+        ]);
+    } else {
+        b24_log('registry: строка удалена', ['element' => $elementId]);
     }
 }
 
@@ -638,6 +833,9 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     }
     if (!$executors) {
         return ['error' => 'Выберите исполнителя.'];
+    }
+    if (!b24_registry_enabled()) {
+        return ['error' => 'Реестр договоров не настроен (B24_REGISTRY_IBLOCK_ID = 0). Создайте список в настройках.'];
     }
 
     $initiatorId = (int)$ctx['user_id'];
@@ -758,42 +956,12 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
         $fields['DEADLINE'] = $deadlineIso;
     }
 
-    $taskResult = b24_call($ctx, 'tasks.task.add', ['fields' => $fields]);
-    if (isset($taskResult['error'])) {
-        b24_log('tasks.task.add: ошибка', [
-            'error'       => (string)$taskResult['error'],
-            'desc'        => b24_clean($taskResult['error_description'] ?? ''),
-            'initiator'   => $initiatorId,
-            'responsible' => $responsibleId,
-            'accomplices' => $taskAccomplices,
-            'auditors'    => $taskAuditors,
-        ]);
-        return ['error' => b24_error_hint($taskResult)];
-    }
-
-    $taskId = (string)($taskResult['result']['task']['id'] ?? '');
-    if ($taskId === '') {
-        return ['error' => 'Битрикс24 не вернул ID задачи.'];
-    }
-
-    b24_log('tasks.task.add: создана', [
-        'task'        => $taskId,
-        'initiator'   => $initiatorId,
-        'responsible' => $responsibleId,
-        'accomplices' => $taskAccomplices,
-        'auditors'    => $taskAuditors,
-    ]);
-
-    $domain = (string)$ctx['domain'];
-    $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
-    $taskPath = b24_task_path($initiatorId, $taskId);
-
     $contract = [
         'id'                  => bin2hex(random_bytes(6)),
-        'task_id'             => (int)$taskId,
+        'task_id'             => 0,
         'title'               => $title,
-        'task_path'           => $taskPath,
-        'task_link'           => $scheme . '://' . $domain . $taskPath,
+        'task_path'           => '',
+        'task_link'           => '',
         'company'             => $noCompany ? '' : $company,
         'company_id'          => $companyId,
         'document_type'       => $documentType,
@@ -837,8 +1005,56 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     ];
 
     $registryResult = b24_registry_add($ctx, $contract);
-    $contract['registry_element_id'] = (int)($registryResult['id'] ?? 0);
-    b24_contract_save($contract);
+    $elementId = (int)($registryResult['id'] ?? 0);
+
+    if ($elementId <= 0) {
+        b24_log('contract: реестр не записан, задача не создавалась', [
+            'error' => (string)($registryResult['error'] ?? ''),
+        ]);
+        return ['error' => 'Не удалось записать договор в реестр: '
+            . (string)($registryResult['error'] ?? 'неизвестная ошибка')
+            . '. Задача не создавалась, подробности в storage/logs/app.log.'];
+    }
+
+    $contract['registry_element_id'] = $elementId;
+
+    $taskResult = b24_call($ctx, 'tasks.task.add', ['fields' => $fields]);
+    if (isset($taskResult['error'])) {
+        b24_log('tasks.task.add: ошибка', [
+            'error'       => (string)$taskResult['error'],
+            'desc'        => b24_clean($taskResult['error_description'] ?? ''),
+            'initiator'   => $initiatorId,
+            'responsible' => $responsibleId,
+            'accomplices' => $taskAccomplices,
+            'auditors'    => $taskAuditors,
+        ]);
+        // Строка уже создана — убираем, чтобы не было записи без задачи.
+        b24_registry_delete($ctx, $elementId);
+        return ['error' => b24_error_hint($taskResult)];
+    }
+
+    $taskId = (string)($taskResult['result']['task']['id'] ?? '');
+    if ($taskId === '') {
+        b24_registry_delete($ctx, $elementId);
+        return ['error' => 'Битрикс24 не вернул ID задачи.'];
+    }
+
+    $domain = (string)$ctx['domain'];
+    $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
+    $taskPath = b24_task_path($initiatorId, $taskId);
+
+    $contract['task_id'] = (int)$taskId;
+    $contract['task_path'] = $taskPath;
+    $contract['task_link'] = $scheme . '://' . $domain . $taskPath;
+    b24_registry_update($ctx, $contract);
+
+    b24_log('tasks.task.add: создана', [
+        'task'        => $taskId,
+        'initiator'   => $initiatorId,
+        'responsible' => $responsibleId,
+        'accomplices' => $taskAccomplices,
+        'auditors'    => $taskAuditors,
+    ]);
 
     b24_log('contract: создан', [
         'id'     => $contract['id'],
@@ -848,16 +1064,7 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
         'registry' => $contract['registry_element_id'],
     ]);
 
-    $result = ['contract' => $contract];
-    if (!b24_registry_enabled()) {
-        $result['warning'] = 'Реестр отключён: B24_REGISTRY_IBLOCK_ID = 0. Договор сохранён только в приложении.';
-    } elseif ((int)$contract['registry_element_id'] <= 0) {
-        $result['warning'] = 'Договор создан, но строка в реестр Битрикс24 не добавилась: '
-            . (string)($registryResult['error'] ?? 'неизвестная ошибка')
-            . '. Подробности — в storage/logs/app.log.';
-    }
-
-    return $result;
+    return ['contract' => $contract];
 }
 
 /* ==================================================================
