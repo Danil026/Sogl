@@ -235,11 +235,24 @@ function b24_http(string $url, ?array $jsonPayload = null, int $timeout = 30): a
         CURLOPT_CONNECTTIMEOUT => 10,
         CURLOPT_TIMEOUT        => $timeout,
         CURLOPT_FOLLOWLOCATION => false,
-        CURLOPT_SSL_VERIFYPEER => true,
-        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_SSL_VERIFYPEER => (bool)B24_SSL_VERIFY,
+        CURLOPT_SSL_VERIFYHOST => B24_SSL_VERIFY ? 2 : 0,
         CURLOPT_USERAGENT      => 'B24ContractApp/2.0',
         CURLOPT_ENCODING       => '',
     ];
+
+    // Если портал на этом же сервере, снаружи он по публичному IP,
+    // а изнутри — по 127.0.0.1. CONNECT_TO сохраняет заголовок Host
+    // (важно при нескольких сайтах на одном сервере).
+    $connectTo = (string)($GLOBALS['b24_connect_to'] ?? (defined('B24_PORTAL_CONNECT_TO') ? B24_PORTAL_CONNECT_TO : ''));
+    if ($connectTo !== '') {
+        $parts = explode(':', $connectTo);
+        $targetHost = (string)($parts[0] ?? '');
+        if ($targetHost !== ''
+            && preg_match('~^https?://' . preg_quote($targetHost, '~') . '(?=[:/])~i', $url)) {
+            $options[CURLOPT_CONNECT_TO] = [$connectTo];
+        }
+    }
 
     if ($jsonPayload !== null) {
         $body = json_encode($jsonPayload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
@@ -297,8 +310,21 @@ function b24_sanitize_domain(string $domain): string
 
 function b24_endpoint(string $domain, int $protocol = 1): string
 {
-    $scheme = $protocol === 0 ? 'http' : 'https';
-    return $scheme . '://' . $domain . '/rest/';
+    $scheme = (string)B24_PORTAL_SCHEME;
+    if ($scheme !== 'http' && $scheme !== 'https') {
+        $scheme = $protocol === 0 ? 'http' : 'https';
+    }
+
+    $host = trim((string)B24_PORTAL_HOST);
+    if ($host === '') {
+        $host = trim($domain);
+    }
+    $port = (int)B24_PORTAL_PORT;
+    if ($port > 0 && !preg_match('~:\d+$~', $host)) {
+        $host .= ':' . $port;
+    }
+
+    return $scheme . '://' . $host . '/rest/';
 }
 
 function b24_domain_from_referer(): string
@@ -670,8 +696,76 @@ function b24_refresh(array &$ctx): bool
  *
  * @return array ответ Битрикс24 или ['error' => 'TRANSPORT', ...]
  */
+/**
+ * Если портал стоит на этом же сервере, снаружи он доступен по публичному IP,
+ * а изнутри — по 127.0.0.1 (NAT loopback). Запоминаем CONNECT_TO:
+ * URL и заголовок Host остаются публичными, а TCP идёт на локальный адрес.
+ */
+function b24_save_portal_config(string $connectTo): void
+{
+    $connectTo = trim($connectTo);
+    if ($connectTo === '') {
+        return;
+    }
+
+    $content = "<?php\n"
+        . "// Создано автоматически: портал доступен с этого же сервера.\n"
+        . "if (!defined('B24_PORTAL_CONNECT_TO')) {\n"
+        . "    define('B24_PORTAL_CONNECT_TO', " . var_export($connectTo, true) . ");\n"
+        . "}\n";
+    @file_put_contents(b24_storage_dir() . '/config.portal.php', $content, LOCK_EX);
+}
+
+function b24_try_local_portal(array &$ctx, array $transport): bool
+{
+    if ((string)B24_PORTAL_HOST !== '') {
+        return false;
+    }
+
+    $endpoint = (string)($ctx['endpoint'] ?? '');
+    $host = parse_url($endpoint, PHP_URL_HOST);
+    if (!is_string($host) || filter_var($host, FILTER_VALIDATE_IP) === false || $host === '127.0.0.1') {
+        return false;
+    }
+
+    $error = strtolower((string)($transport['error'] ?? ''));
+    if (strpos($error, 'refused') === false
+        && strpos($error, 'failed to connect') === false
+        && strpos($error, 'could not connect') === false) {
+        return false;
+    }
+
+    $scheme = (string)(parse_url($endpoint, PHP_URL_SCHEME) ?: 'http');
+    $port = (int)(parse_url($endpoint, PHP_URL_PORT) ?: ($scheme === 'https' ? 443 : 80));
+    if ($port <= 0) {
+        return false;
+    }
+
+    $connectTo = $host . ':' . $port . ':127.0.0.1:' . $port;
+    $GLOBALS['b24_connect_to'] = $connectTo;
+
+    $test = b24_http(rtrim($endpoint, '/') . '/profile', [
+        'auth' => (string)($ctx['access_token'] ?? ''),
+    ]);
+    if (!is_array($test['json'])) {
+        unset($GLOBALS['b24_connect_to']);
+        return false;
+    }
+
+    b24_save_portal_config($connectTo);
+    b24_log('portal: подключение через 127.0.0.1', ['connect_to' => $connectTo]);
+    return true;
+}
+
 function b24_call(array &$ctx, string $method, array $params = [], int $attempt = 0): array
 {
+    if ((string)B24_PORTAL_HOST !== '') {
+        $ctx['endpoint'] = b24_endpoint(
+            (string)($ctx['domain'] ?? ''),
+            (int)($ctx['protocol'] ?? 1)
+        );
+    }
+
     $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
     $token = (string)($ctx['access_token'] ?? '');
 
@@ -687,6 +781,9 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
 
     $res = b24_http($endpoint . '/' . $method, $payload);
     if (!is_array($res['json'])) {
+        if ($attempt === 0 && b24_try_local_portal($ctx, $res)) {
+            return b24_call($ctx, $method, $params, 1);
+        }
         return [
             'error'             => 'TRANSPORT',
             'error_description' => (string)($res['error'] ?? 'Нет ответа от Битрикс24'),

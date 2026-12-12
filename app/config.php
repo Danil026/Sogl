@@ -67,6 +67,11 @@ if (is_file($b24GeneratedScanConfig)) {
     require $b24GeneratedScanConfig;
 }
 
+$b24GeneratedPortalConfig = rtrim((string)B24_STORAGE_DIR, "/\\") . '/config.portal.php';
+if (is_file($b24GeneratedPortalConfig)) {
+    require $b24GeneratedPortalConfig;
+}
+
 /* ------------------------------------------------------------------
  * 3. Администраторы приложения
  * ------------------------------------------------------------------
@@ -274,6 +279,41 @@ if (!defined('B24_SCAN_FOLDER_NAME')) {
 }
 if (!defined('B24_APP_VERSION')) {
     define('B24_APP_VERSION', '3.1');
+}
+
+/* ------------------------------------------------------------------
+ * 3.0. Подключение к порталу
+ * ------------------------------------------------------------------
+ * Иногда Битрикс24 передаёт PROTOCOL=0 (http), хотя портал доступен
+ * только по https — тогда соединение с портом 80 отклоняется.
+ *
+ * B24_PORTAL_SCHEME — принудительная схема: 'https' или 'http'.
+ * B24_PORTAL_HOST   — адрес портала для REST, если он отличается от
+ *                     домена, который передал Битрикс24 (например,
+ *                     приложение и портал на одном сервере: 127.0.0.1).
+ * B24_PORTAL_PORT   — нестандартный порт, например 8443 (0 — по схеме).
+ * B24_SSL_VERIFY    — проверять SSL-сертификат (для IP/самоподписанного
+ *                     можно временно выключить).
+ */
+if (!defined('B24_PORTAL_SCHEME')) {
+    $b24PortalSchemeEnv = getenv('B24_PORTAL_SCHEME');
+    define('B24_PORTAL_SCHEME', $b24PortalSchemeEnv ? strtolower(trim($b24PortalSchemeEnv)) : '');
+}
+if (!defined('B24_PORTAL_HOST')) {
+    $b24PortalHostEnv = getenv('B24_PORTAL_HOST');
+    define('B24_PORTAL_HOST', $b24PortalHostEnv ? trim($b24PortalHostEnv) : '');
+}
+if (!defined('B24_PORTAL_CONNECT_TO')) {
+    $b24PortalConnectToEnv = getenv('B24_PORTAL_CONNECT_TO');
+    define('B24_PORTAL_CONNECT_TO', $b24PortalConnectToEnv ? trim($b24PortalConnectToEnv) : '');
+}
+if (!defined('B24_PORTAL_PORT')) {
+    $b24PortalPortEnv = getenv('B24_PORTAL_PORT');
+    define('B24_PORTAL_PORT', $b24PortalPortEnv !== false ? (int)$b24PortalPortEnv : 0);
+}
+if (!defined('B24_SSL_VERIFY')) {
+    $b24SslVerifyEnv = getenv('B24_SSL_VERIFY');
+    define('B24_SSL_VERIFY', $b24SslVerifyEnv !== false ? (bool)(int)$b24SslVerifyEnv : true);
 }
 if (!defined('B24_USERS_CACHE_TTL')) {
     define('B24_USERS_CACHE_TTL', 600); // кеш списка сотрудников, секунд
