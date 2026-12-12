@@ -124,6 +124,15 @@ if (!defined('B24_DEFAULT_APPROVER_ID')) {
     define('B24_DEFAULT_APPROVER_ID', $b24ApproverEnv !== false ? (int)$b24ApproverEnv : 0);
 }
 
+/* Добавлять проверяющих наблюдателями в задачу (чтобы видели её без админ-прав). */
+if (!defined('B24_APPROVERS_AS_AUDITORS')) {
+    $b24ApproversAsAuditorsEnv = getenv('B24_APPROVERS_AS_AUDITORS');
+    define(
+        'B24_APPROVERS_AS_AUDITORS',
+        $b24ApproversAsAuditorsEnv !== false ? (bool)(int)$b24ApproversAsAuditorsEnv : true
+    );
+}
+
 /* ------------------------------------------------------------------
  * 5.1. Кто видит все договоры
  * ------------------------------------------------------------------
@@ -241,6 +250,10 @@ if (!defined('B24_REGISTRY_IBLOCK_ID')) {
 if (!defined('B24_REGISTRY_URL')) {
     $b24RegistryUrlEnv = getenv('B24_REGISTRY_URL');
     define('B24_REGISTRY_URL', $b24RegistryUrlEnv ?: '');
+}
+if (!defined('B24_REGISTRY_URL_TEMPLATE')) {
+    $b24RegistryUrlTemplateEnv = getenv('B24_REGISTRY_URL_TEMPLATE');
+    define('B24_REGISTRY_URL_TEMPLATE', $b24RegistryUrlTemplateEnv ?: '');
 }
 if (!defined('B24_REGISTRY_FIELDS')) {
     $b24RegistryFieldsEnv = getenv('B24_REGISTRY_FIELDS');

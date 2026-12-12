@@ -417,6 +417,11 @@ header('Cache-Control: no-store');
         table{width:100%;border-collapse:collapse;font-size:.85rem}
         th,td{text-align:left;padding:9px 8px;border-bottom:1px solid #eef0f4;vertical-align:top}
         th{font-weight:600;color:#4b5563;font-size:.73rem;text-transform:uppercase;letter-spacing:.35px}
+        th.sortable{cursor:pointer;user-select:none;white-space:nowrap}
+        th.sortable:hover{color:#2e3f9e}
+        .sort-ico{display:inline-block;margin-left:4px;font-size:.7rem;color:#9aa1ad}
+        th.is-asc .sort-ico::after{content:'▲'}
+        th.is-desc .sort-ico::after{content:'▼'}
         .empty{text-align:center;color:#9aa1ad;padding:26px 0;font-style:italic}
         .status{display:inline-block;padding:3px 10px;border-radius:999px;font-size:.76rem;font-weight:600;
             white-space:nowrap}
@@ -612,6 +617,7 @@ header('Cache-Control: no-store');
                 <div class="filters">
                     <?php if ($viewAll): ?>
                         <button type="button" class="filter" data-filter="all">Все</button>
+                        <button type="button" class="filter" data-filter="mine">Мои</button>
                         <button type="button" class="filter is-active" data-filter="active">В работе</button>
                         <button type="button" class="filter" data-filter="review">На проверке</button>
                         <button type="button" class="filter" data-filter="done">Согласовано</button>
@@ -627,13 +633,13 @@ header('Cache-Control: no-store');
                 <table>
                     <thead>
                     <tr>
-                        <th>Компания</th>
-                        <th>Инициатор</th>
-                        <th>Исполнитель</th>
-                        <th>Наблюдатели</th>
-                        <th>Создан</th>
-                        <th>Статус</th>
-                        <th>Задача</th>
+                        <th class="sortable" data-sort="company">Компания<span class="sort-ico"></span></th>
+                        <th class="sortable" data-sort="initiator">Инициатор<span class="sort-ico"></span></th>
+                        <th class="sortable" data-sort="responsible">Исполнитель<span class="sort-ico"></span></th>
+                        <th class="sortable" data-sort="auditors">Наблюдатели<span class="sort-ico"></span></th>
+                        <th class="sortable is-desc" data-sort="created">Создан<span class="sort-ico"></span></th>
+                        <th class="sortable" data-sort="status">Статус<span class="sort-ico"></span></th>
+                        <th class="sortable" data-sort="task">Задача<span class="sort-ico"></span></th>
                         <th>Действия</th>
                     </tr>
                     </thead>
@@ -711,6 +717,16 @@ header('Cache-Control: no-store');
                         <button type="button" class="approver-remove" data-default-approver-remove title="Удалить">×</button>
                     </div>
                 </template>
+
+                <label class="checkbox" style="margin-top:12px">
+                    <input type="checkbox" id="approversAsAuditors"
+                        <?= !empty($settings['approvers_as_auditors']) ? 'checked' : '' ?>>
+                    добавлять проверяющих наблюдателями в задачу
+                </label>
+                <div class="help">
+                    Проверяющий увидит задачу, даже если он не администратор. Задачу закроет
+                    приложение после последней стадии.
+                </div>
             </div>
 
             <div class="card">
@@ -754,9 +770,6 @@ header('Cache-Control: no-store');
                     <dd>
                         <?php if (b24_registry_enabled()): ?>
                             список #<?= (int)B24_REGISTRY_IBLOCK_ID ?>
-                            <?php if (b24_registry_url($domain, (int)$ctx['protocol']) !== ''): ?>
-                                · <a class="link" href="<?= b24_h(b24_registry_url($domain, (int)$ctx['protocol'])) ?>" target="_blank" rel="noopener">открыть</a>
-                            <?php endif; ?>
                         <?php else: ?>
                             не настроен (B24_REGISTRY_IBLOCK_ID = 0) — договоры хранятся только в приложении
                         <?php endif; ?>
@@ -785,7 +798,9 @@ header('Cache-Control: no-store');
             · настройки доступны администраторам приложения
         <?php endif; ?>
         · версия <?= b24_h(B24_APP_VERSION) ?>
-        · <a href="diagnose.php" target="_blank" rel="noopener">диагностика</a>
+        <?php if ($isAdmin): ?>
+            · <a href="diagnose.php" target="_blank" rel="noopener">диагностика</a>
+        <?php endif; ?>
     </div>
 </div>
 
@@ -1577,6 +1592,62 @@ header('Cache-Control: no-store');
         sentBanner.hidden = false;
     }
 
+    var sortState = {key: 'created', dir: -1};
+    var sortColumns = {company: 0, initiator: 1, responsible: 2, auditors: 3, created: 4, status: 5, task: 6};
+
+    function sortContractsBy(key, dir) {
+        if (!contractsBody || sortColumns[key] === undefined) {
+            return;
+        }
+        var col = sortColumns[key];
+        var rows = Array.prototype.slice.call(contractsBody.querySelectorAll('tr[data-id]'));
+
+        rows.sort(function (a, b) {
+            if (key === 'created') {
+                var at = Date.parse(a.getAttribute('data-created') || '') || 0;
+                var bt = Date.parse(b.getAttribute('data-created') || '') || 0;
+                return (at - bt) * dir;
+            }
+
+            var aCell = a.children[col];
+            var bCell = b.children[col];
+            var aText = aCell ? aCell.textContent.trim() : '';
+            var bText = bCell ? bCell.textContent.trim() : '';
+
+            if (key === 'task') {
+                var aNum = parseInt(aText.replace(/\D+/g, ''), 10) || 0;
+                var bNum = parseInt(bText.replace(/\D+/g, ''), 10) || 0;
+                if (aNum !== bNum) {
+                    return (aNum - bNum) * dir;
+                }
+            }
+
+            return aText.localeCompare(bText, 'ru', {numeric: true, sensitivity: 'base'}) * dir;
+        });
+
+        rows.forEach(function (row) {
+            contractsBody.appendChild(row);
+        });
+
+        document.querySelectorAll('#panel-contracts th.sortable').forEach(function (th) {
+            var active = th.getAttribute('data-sort') === key;
+            th.classList.toggle('is-asc', active && dir === 1);
+            th.classList.toggle('is-desc', active && dir === -1);
+        });
+    }
+
+    document.querySelectorAll('#panel-contracts th.sortable').forEach(function (th) {
+        th.addEventListener('click', function () {
+            var key = th.getAttribute('data-sort');
+            var dir = sortState.key === key ? -sortState.dir : (key === 'created' ? -1 : 1);
+            sortState = {key: key, dir: dir};
+            sortContractsBy(key, dir);
+        });
+    });
+
+    sortContractsBy('created', -1);
+    applyFilter();
+
     function applyFilter() {
         if (!contractsBody) {
             return;
@@ -1637,6 +1708,8 @@ header('Cache-Control: no-store');
 
                 if (data.html !== undefined) {
                     contractsBody.innerHTML = data.html;
+                    sortContractsBy(sortState.key, sortState.dir);
+                    applyFilter();
                 }
                 var badge = document.getElementById('pendingBadge');
                 if (badge) {
@@ -1864,6 +1937,7 @@ header('Cache-Control: no-store');
             body.append('auditors', auditors.join(','));
             body.append('view_all', viewAll.join(','));
             body.append('scan_uploaders', scanUploaders.join(','));
+            body.append('approvers_as_auditors', document.getElementById('approversAsAuditors').checked ? '1' : '0');
             body.append('default_approvers', JSON.stringify(defaultApprovers));
             body.append('maps', JSON.stringify(maps));
 

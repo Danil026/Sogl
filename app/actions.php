@@ -240,6 +240,7 @@ function b24_action_save_settings(): void
         'approvers'         => $approvers,
         'view_all'          => b24_ids((string)($_POST['view_all'] ?? '')),
         'scan_uploaders'    => b24_ids((string)($_POST['scan_uploaders'] ?? '')),
+        'approvers_as_auditors' => !empty($_POST['approvers_as_auditors']),
     ]);
 
     if (!$saved) {

@@ -12,6 +12,18 @@ define('B24_APP', true);
 require_once __DIR__ . '/b24.php';
 require_once __DIR__ . '/contracts.php';
 
+/* Диагностика — только администраторам приложения. */
+$diagFrame = b24_frame_auth();
+$diagUserId = 0;
+if ($diagFrame !== null) {
+    $diagBoot = b24_bootstrap_user($diagFrame);
+    $diagUserId = (int)($diagBoot['ctx']['user_id'] ?? 0);
+}
+if ($diagUserId <= 0 || !b24_is_admin($diagUserId)) {
+    b24_page_error(403, 'Диагностика доступна только администратору', 'Откройте приложение из Битрикс24 под администратором приложения.');
+    exit;
+}
+
 $checks = [];
 $fatal = false;
 
@@ -95,7 +107,7 @@ b24_diag_add(
     'Реестр договоров',
     true,
     b24_registry_enabled()
-        ? 'список #' . (int)B24_REGISTRY_IBLOCK_ID . ' · ' . (b24_registry_url($portalOk ? $portal['domain'] : '') ?: 'ссылка не задана')
+        ? 'список #' . (int)B24_REGISTRY_IBLOCK_ID
         : 'не настроен (B24_REGISTRY_IBLOCK_ID = 0) — договоры хранятся только в приложении'
 );
 
@@ -228,7 +240,7 @@ $logFile = $logDir . '/app.log';
 if (is_file($logFile)) {
     $raw = (string)@file_get_contents($logFile);
     $all = preg_split('~\R~', trim($raw)) ?: [];
-    $logLines = array_slice($all, -25);
+    $logLines = array_slice($all, -100);
 }
 
 b24_page_head('Диагностика приложения');

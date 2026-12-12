@@ -942,6 +942,19 @@ function b24_error_hint(array $res): string
         case 'no_install_app':
             return 'Приложение не установлено в этом Битрикс24. Обратитесь к администратору портала.';
 
+        case 'ERROR_TASK_CREATE_ACCESS_DENIED':
+        case 'ERROR_TASK_UPDATE_ACCESS_DENIED':
+            return 'Битрикс24 запретил этому сотруднику создать задачу на выбранного исполнителя '
+                . '(' . ($desc !== '' ? $desc : 'недостаточно прав') . '). '
+                . 'Это портальное правило, а не ошибка приложения. '
+                . 'Администратор включает его в «Задачи и проекты → Ещё → Права доступа»: '
+                . 'в роли сотрудника нужны права «Постановка задач сотрудникам своего отдела», '
+                . '«Постановка задач начальнику своего отдела», «Постановка задач сотрудникам других отделов» '
+                . 'и «Постановка задач начальникам других отделов». '
+                . 'Права нужны не только на исполнителя, но и на проверяющих/наблюдателей, '
+                . 'которых приложение добавляет в задачу. '
+                . 'Либо выберите исполнителем себя — но проверяющих всё равно нужно иметь право добавлять.';
+
         case 'ERROR_CORE':
             // Самый частый отказ: в Битрикс24 сотруднику запрещено ставить задачи
             // выбранному человеку. Текст портала: «Недостаточно прав для создания
@@ -1200,6 +1213,7 @@ function b24_settings(): array
         'approvers'         => [],
         'view_all'          => b24_ids(B24_VIEW_ALL_IDS),
         'scan_uploaders'    => b24_ids(B24_SCAN_UPLOADER_IDS),
+        'approvers_as_auditors' => (bool)B24_APPROVERS_AS_AUDITORS,
     ];
 
     $saved = b24_read_json(b24_settings_file());
@@ -1227,6 +1241,9 @@ function b24_settings(): array
     }
     if (isset($saved['scan_uploaders'])) {
         $settings['scan_uploaders'] = b24_ids($saved['scan_uploaders']);
+    }
+    if (isset($saved['approvers_as_auditors'])) {
+        $settings['approvers_as_auditors'] = (bool)$saved['approvers_as_auditors'];
     }
     if (isset($saved['approvers']) && is_array($saved['approvers'])) {
         $map = [];
@@ -1257,6 +1274,7 @@ function b24_save_settings(array $settings): bool
         'approvers'         => [],
         'view_all'          => b24_ids($settings['view_all'] ?? []),
         'scan_uploaders'    => b24_ids($settings['scan_uploaders'] ?? []),
+        'approvers_as_auditors' => !empty($settings['approvers_as_auditors']),
     ];
 
     if (isset($settings['approvers']) && is_array($settings['approvers'])) {
@@ -1735,7 +1753,7 @@ function b24_attach_scan(array &$ctx, int $taskId, int $fileId): ?string
 
 function b24_complete_task(array &$ctx, int $taskId): void
 {
-    $res = b24_call($ctx, 'tasks.task.complete', ['taskId' => $taskId]);
+    $res = b24_user_or_service_call($ctx, 'tasks.task.complete', ['taskId' => $taskId]);
     if (isset($res['error'])) {
         b24_log('tasks.task.complete: ошибка', [
             'error' => (string)$res['error'],

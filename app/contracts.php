@@ -216,15 +216,12 @@ function b24_registry_url(string $domain, int $protocol = 1): string
     if ((string)B24_REGISTRY_URL !== '') {
         return (string)B24_REGISTRY_URL;
     }
-    if ($domain === '') {
-        return '';
-    }
-    if (b24_registry_enabled()) {
-        $scheme = (string)B24_PORTAL_SCHEME;
-        if ($scheme !== 'http' && $scheme !== 'https') {
-            $scheme = $protocol === 0 ? 'http' : 'https';
-        }
-        return $scheme . '://' . $domain . '/company/lists/' . (int)B24_REGISTRY_IBLOCK_ID . '/';
+    if ((string)B24_REGISTRY_URL_TEMPLATE !== '' && $domain !== '') {
+        return str_replace(
+            ['{domain}', '{id}'],
+            [$domain, (string)(int)B24_REGISTRY_IBLOCK_ID],
+            (string)B24_REGISTRY_URL_TEMPLATE
+        );
     }
     return '';
 }
@@ -517,28 +514,49 @@ function b24_contracts_sync_registry(array &$ctx): void
     ]);
 }
 
-function b24_registry_add(array &$ctx, array $contract): int
+function b24_registry_add(array &$ctx, array $contract): array
 {
     if (!b24_registry_enabled()) {
-        return 0;
+        b24_log('registry: отключён', ['iblock' => 0]);
+        return ['id' => 0, 'error' => 'реестр отключён (B24_REGISTRY_IBLOCK_ID = 0)'];
     }
+
+    $payload = b24_registry_payload($contract);
+    b24_log('registry: добавляю строку', [
+        'iblock'  => (int)B24_REGISTRY_IBLOCK_ID,
+        'company' => (string)($contract['company'] ?? ''),
+        'fields'  => array_keys($payload),
+    ]);
 
     $res = b24_registry_call($ctx, 'lists.element.add', [
         'IBLOCK_TYPE_ID' => (string)B24_REGISTRY_IBLOCK_TYPE,
         'IBLOCK_ID'      => (int)B24_REGISTRY_IBLOCK_ID,
         'ELEMENT_CODE'   => 'contract_' . substr((string)$contract['id'], 0, 40),
-        'FIELDS'         => b24_registry_payload($contract),
+        'FIELDS'         => $payload,
     ]);
 
     if (isset($res['error'])) {
         b24_log('lists.element.add: ошибка', [
-            'error' => (string)$res['error'],
-            'desc'  => b24_clean($res['error_description'] ?? ''),
+            'error'  => (string)$res['error'],
+            'desc'   => b24_clean($res['error_description'] ?? ''),
+            'iblock' => (int)B24_REGISTRY_IBLOCK_ID,
+            'fields' => array_keys($payload),
         ]);
-        return 0;
+        return ['id' => 0, 'error' => b24_error_hint($res)];
     }
 
-    return (int)($res['result'] ?? 0);
+    $elementId = (int)($res['result'] ?? 0);
+    if ($elementId <= 0) {
+        b24_log('lists.element.add: пустой ID', ['result' => $res['result'] ?? null]);
+        return ['id' => 0, 'error' => 'список не вернул ID элемента'];
+    }
+
+    b24_log('registry: строка добавлена', [
+        'element' => $elementId,
+        'iblock'  => (int)B24_REGISTRY_IBLOCK_ID,
+        'company' => (string)($contract['company'] ?? ''),
+    ]);
+    return ['id' => $elementId, 'error' => ''];
 }
 
 function b24_registry_update(array &$ctx, array $contract): void
@@ -557,8 +575,14 @@ function b24_registry_update(array &$ctx, array $contract): void
 
     if (isset($res['error'])) {
         b24_log('lists.element.update: ошибка', [
-            'error' => (string)$res['error'],
-            'desc'  => b24_clean($res['error_description'] ?? ''),
+            'error'   => (string)$res['error'],
+            'desc'    => b24_clean($res['error_description'] ?? ''),
+            'element' => $elementId,
+        ]);
+    } else {
+        b24_log('registry: строка обновлена', [
+            'element' => $elementId,
+            'status'  => (string)($contract['status'] ?? ''),
         ]);
     }
 }
@@ -698,12 +722,24 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
         . 'в приложении прикладывает скан и нажимает «Согласовать», проверяющий подтверждает, '
         . 'и после этого задача закрывается.';
 
-    // Проверяющего добавляем в задачу соисполнителем: иначе он не увидит
-    // вложение со сканом и не сможет закрыть задачу (tasks.task.complete
-    // доступен постановщику, исполнителю и соисполнителям).
-    $taskAccomplices = array_values(array_unique(array_merge($accomplices, $approverIds)));
+    // Проверяющий должен видеть задачу. По настройке добавляем его
+    // наблюдателем (AUDITORS) — этого достаточно, чтобы открыть задачу.
+    $approversAsAuditors = (bool)(b24_settings()['approvers_as_auditors'] ?? true);
+    $taskAccomplices = array_values(array_unique(array_merge(
+        $accomplices,
+        $approversAsAuditors ? [] : $approverIds
+    )));
     $taskAccomplices = array_values(array_diff($taskAccomplices, [$responsibleId, $initiatorId]));
-    $taskAuditors = array_values(array_diff($auditors, $taskAccomplices, [$responsibleId, $initiatorId]));
+
+    $taskAuditors = $auditors;
+    if ($approversAsAuditors) {
+        $taskAuditors = array_merge($taskAuditors, $approverIds);
+    }
+    $taskAuditors = array_values(array_unique(array_diff(
+        $taskAuditors,
+        [$responsibleId, $initiatorId],
+        $taskAccomplices
+    )));
 
     $fields = [
         'TITLE'                 => $title,
@@ -725,8 +761,12 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     $taskResult = b24_call($ctx, 'tasks.task.add', ['fields' => $fields]);
     if (isset($taskResult['error'])) {
         b24_log('tasks.task.add: ошибка', [
-            'error' => (string)$taskResult['error'],
-            'desc'  => b24_clean($taskResult['error_description'] ?? ''),
+            'error'       => (string)$taskResult['error'],
+            'desc'        => b24_clean($taskResult['error_description'] ?? ''),
+            'initiator'   => $initiatorId,
+            'responsible' => $responsibleId,
+            'accomplices' => $taskAccomplices,
+            'auditors'    => $taskAuditors,
         ]);
         return ['error' => b24_error_hint($taskResult)];
     }
@@ -735,6 +775,14 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     if ($taskId === '') {
         return ['error' => 'Битрикс24 не вернул ID задачи.'];
     }
+
+    b24_log('tasks.task.add: создана', [
+        'task'        => $taskId,
+        'initiator'   => $initiatorId,
+        'responsible' => $responsibleId,
+        'accomplices' => $taskAccomplices,
+        'auditors'    => $taskAuditors,
+    ]);
 
     $domain = (string)$ctx['domain'];
     $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
@@ -788,7 +836,8 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
         ],
     ];
 
-    $contract['registry_element_id'] = b24_registry_add($ctx, $contract);
+    $registryResult = b24_registry_add($ctx, $contract);
+    $contract['registry_element_id'] = (int)($registryResult['id'] ?? 0);
     b24_contract_save($contract);
 
     b24_log('contract: создан', [
@@ -800,9 +849,12 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     ]);
 
     $result = ['contract' => $contract];
-    if (b24_registry_enabled() && (int)$contract['registry_element_id'] <= 0) {
-        $result['warning'] = 'Договор создан, но строка в реестр Битрикс24 не добавилась. '
-            . 'Проверьте ID списка, коды полей и права на список.';
+    if (!b24_registry_enabled()) {
+        $result['warning'] = 'Реестр отключён: B24_REGISTRY_IBLOCK_ID = 0. Договор сохранён только в приложении.';
+    } elseif ((int)$contract['registry_element_id'] <= 0) {
+        $result['warning'] = 'Договор создан, но строка в реестр Битрикс24 не добавилась: '
+            . (string)($registryResult['error'] ?? 'неизвестная ошибка')
+            . '. Подробности — в storage/logs/app.log.';
     }
 
     return $result;
@@ -1043,7 +1095,17 @@ function b24_contract_visible(array $contract, int $viewerId, bool $viewAll): bo
 
 function b24_contract_involved(array $contract, int $viewerId): bool
 {
-    return b24_contract_visible($contract, $viewerId, false);
+    if ((int)$contract['initiator_id'] === $viewerId
+        || (int)$contract['responsible_id'] === $viewerId) {
+        return true;
+    }
+    foreach (b24_contract_approvers($contract) as $approver) {
+        if ((int)$approver['id'] === $viewerId) {
+            return true;
+        }
+    }
+    return in_array($viewerId, b24_ids($contract['accomplice_ids'] ?? []), true)
+        || in_array($viewerId, b24_ids($contract['auditor_ids'] ?? []), true);
 }
 
 function b24_contract_can_confirm(array $contract, int $viewerId, bool $isAdmin): bool
@@ -1159,7 +1221,8 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
 
     $isMine = b24_contract_involved($contract, $viewerId) ? '1' : '0';
 
-    return '<tr data-id="' . b24_h($id) . '" data-status="' . b24_h($status) . '" data-mine="' . $isMine . '">'
+    return '<tr data-id="' . b24_h($id) . '" data-status="' . b24_h($status) . '" data-mine="' . $isMine . '"'
+        . ' data-created="' . b24_h((string)($contract['created_at'] ?? '')) . '">'
         . '<td><strong>' . b24_h($company) . '</strong>'
         . (!empty($contract['document_type_label'])
             ? '<div class="muted small">' . b24_h((string)$contract['document_type_label']) . '</div>'

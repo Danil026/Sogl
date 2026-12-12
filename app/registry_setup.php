@@ -214,9 +214,12 @@ function b24_registry_write_config(int $iblockId, array $fieldMap, string $domai
     }
 
     $url = (string)B24_REGISTRY_URL;
-    if ($url === '' && $domain !== '') {
-        $scheme = $protocol === 0 ? 'http' : 'https';
-        $url = $scheme . '://' . $domain . '/company/lists/' . $iblockId . '/';
+    if ($url === '' && (string)B24_REGISTRY_URL_TEMPLATE !== '' && $domain !== '') {
+        $url = str_replace(
+            ['{domain}', '{id}'],
+            [$domain, (string)$iblockId],
+            (string)B24_REGISTRY_URL_TEMPLATE
+        );
     }
 
     $formats = (array)B24_REGISTRY_FIELD_FORMAT;
@@ -230,7 +233,7 @@ function b24_registry_write_config(int $iblockId, array $fieldMap, string $domai
         . " * из config.php и создаст реестр заново при следующей установке.\n"
         . " */\n"
         . "define('B24_REGISTRY_IBLOCK_ID', " . (int)$iblockId . ");\n"
-        . "define('B24_REGISTRY_URL', " . var_export($url, true) . ");\n"
+        . ($url !== '' ? "define('B24_REGISTRY_URL', " . var_export($url, true) . ");\n" : '')
         . "define('B24_REGISTRY_FIELDS', " . var_export($fields, true) . ");\n"
         . "define('B24_REGISTRY_FIELD_FORMAT', " . var_export($formats, true) . ");\n";
 
@@ -353,9 +356,12 @@ function b24_registry_ensure(array &$ctx): array
     ]);
 
     $url = (string)B24_REGISTRY_URL;
-    if ($url === '' && (string)($ctx['domain'] ?? '') !== '') {
-        $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
-        $url = $scheme . '://' . $ctx['domain'] . '/company/lists/' . $iblockId . '/';
+    if ($url === '' && (string)B24_REGISTRY_URL_TEMPLATE !== '' && (string)($ctx['domain'] ?? '') !== '') {
+        $url = str_replace(
+            ['{domain}', '{id}'],
+            [(string)$ctx['domain'], (string)$iblockId],
+            (string)B24_REGISTRY_URL_TEMPLATE
+        );
     }
 
     return [
