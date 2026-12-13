@@ -111,7 +111,8 @@ if ($event === 'ONAPPINSTALL') {
 
     // Общая папка для сканов: все могут добавлять, удалять — нет.
     $scanFolderId = b24_scan_ensure_folder($registryCtx);
-    b24_log('install: папка сканов', ['folder' => $scanFolderId]);
+    $tempScanFolderId = b24_scan_ensure_temp_folder($registryCtx, false, $scanFolderId);
+    b24_log('install: папка сканов', ['folder' => $scanFolderId, 'temp' => $tempScanFolderId]);
 
     // Ответ должен быть коротким и без HTML.
     header('Content-Type: text/plain; charset=utf-8');
@@ -152,6 +153,7 @@ if ($frame !== null) {
     ];
     $registry = b24_registry_ensure($registryCtx);
     $scanFolderId = b24_scan_ensure_folder($registryCtx);
+    $tempScanFolderId = b24_scan_ensure_temp_folder($registryCtx, false, $scanFolderId);
 
     b24_page_head('Установка приложения');
     ?>
@@ -168,14 +170,14 @@ if ($frame !== null) {
             Реестр не создан: <?= b24_h(implode('; ', (array)$registry['errors'])) ?>
         </p>
     <?php endif; ?>
-    <?php if ($scanFolderId > 0): ?>
+    <?php if ($scanFolderId > 0 && $tempScanFolderId > 0): ?>
         <p class="muted small">
-            Сканы: общая папка «<?= b24_h(B24_SCAN_FOLDER_NAME) ?>» #<?= (int)$scanFolderId ?>
-            (все могут добавлять, удалять — нет).
+            Сканы: промежуточная папка #<?= (int)$tempScanFolderId ?>,
+            конечная «<?= b24_h(B24_SCAN_FOLDER_NAME) ?>» #<?= (int)$scanFolderId ?>.
         </p>
     <?php else: ?>
         <p class="muted small" style="color:#a12626">
-            Общая папка для сканов не создана. Проверьте права на Диск.
+            Папки для сканов не созданы. Проверьте права на Диск.
         </p>
     <?php endif; ?>
     <p id="status">Сообщаем Битрикс24, что установка завершена…</p>

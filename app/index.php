@@ -46,6 +46,9 @@ if ($requestMethod === 'POST' && $action !== '') {
         case 'reject_contract':
             b24_action_reject_contract();
             break;
+        case 'archive_contract':
+            b24_action_archive_contract();
+            break;
         case 'contracts':
             b24_action_contracts();
             break;
@@ -172,15 +175,21 @@ foreach (b24_ids($settings['scan_uploaders'] ?? []) as $scanUploaderId) {
     }
 }
 
-/* Крайний срок по умолчанию: сегодня + 5 дней, 16:50, с переносом
- * с субботы/воскресенья на понедельник. */
-$defaultDeadlineTime = '16:50';
-$defaultDeadline = new DateTime('now');
-$defaultDeadline->modify('+5 days');
-while ((int)$defaultDeadline->format('N') >= 6) {
-    $defaultDeadline->modify('+1 day');
+$approveAdminPreselect = [];
+foreach (b24_ids($settings['approve_as_admin'] ?? []) as $approveAdminId) {
+    if (isset($usersById[$approveAdminId])) {
+        $approveAdminPreselect[] = ['id' => $approveAdminId, 'name' => b24_user_name($usersById[$approveAdminId])];
+    }
 }
-$defaultDeadlineDate = $defaultDeadline->format('Y-m-d');
+
+$draftMaxFiles = (int)($settings['draft_max_files'] ?? B24_DRAFT_MAX_FILES);
+$draftMaxMb = (int)($settings['draft_max_mb'] ?? B24_DRAFT_MAX_MB);
+$draftExtensionsText = implode(', ', b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS));
+$draftDefaultExtensionsText = implode(', ', b24_parse_extensions(B24_DRAFT_EXTENSIONS));
+
+/* Крайний срок: дата по умолчанию пустая и обязательна, время — 16:50. */
+$defaultDeadlineTime = '16:50';
+$defaultDeadlineDate = '';
 
 /**
  * Опции для select «сотрудник».
@@ -335,6 +344,14 @@ header('Cache-Control: no-store');
         .field{margin-bottom:16px}
         .field > label{display:block;font-weight:500;margin-bottom:6px;font-size:.9rem}
         .field .help{color:#8b93a1;font-size:.78rem;margin-top:5px}
+        .field.is-invalid > label,
+        .field.is-invalid .field-head > label:first-child{color:#c02626}
+        .field.is-invalid input[type=text],
+        .field.is-invalid input[type=date],
+        .field.is-invalid input[type=time],
+        .field.is-invalid select,
+        .field.is-invalid textarea,
+        .field.is-invalid .people__control{border-color:#d64040;box-shadow:0 0 0 2px rgba(214,64,64,.12)}
         .row2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
         @media (max-width:760px){.row2{grid-template-columns:1fr}}
         input[type=text],input[type=date],input[type=time],input[type=search],select,textarea{
@@ -453,6 +470,9 @@ header('Cache-Control: no-store');
         .map-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
         .map-row select{flex:1 1 200px;padding:8px 10px;font-size:.85rem}
         .map-row select.stage{flex:0 0 130px}
+        .doc-type-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+        .doc-type-row input[type=text]{flex:1 1 180px;padding:8px 10px;font-size:.85rem}
+        .doc-type-row input[data-doc-type-key]{flex:0 0 150px}
         .approver-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
         .approver-row select{flex:1 1 220px;padding:8px 10px;font-size:.86rem}
         .approver-row select.stage{flex:0 0 140px}
@@ -482,7 +502,6 @@ header('Cache-Control: no-store');
             <div class="avatar"><?= b24_h($initials !== '' ? $initials : 'B24') ?></div>
             <div>
                 <div class="user__name"><?= b24_h($selfName) ?><?= $isAdmin ? ' · админ' : '' ?></div>
-                <div class="muted small"><?= b24_h($domain) ?></div>
             </div>
         </div>
     </div>
@@ -531,7 +550,7 @@ header('Cache-Control: no-store');
                 <label for="documentType">Тип документа *</label>
                 <select id="documentType">
                     <option value="">— выберите —</option>
-                    <?php foreach ((array)B24_DOCUMENT_TYPES as $typeKey => $typeLabel): ?>
+                    <?php foreach (b24_document_types($settings) as $typeKey => $typeLabel): ?>
                         <option value="<?= b24_h($typeKey) ?>"><?= b24_h($typeLabel) ?></option>
                     <?php endforeach; ?>
                 </select>
@@ -552,6 +571,18 @@ header('Cache-Control: no-store');
                 <label for="description">Описание задачи *</label>
                 <textarea id="description" maxlength="5000"
                           placeholder="Что нужно проверить в договоре: условия, сроки, штрафы, порядок оплаты…"></textarea>
+            </div>
+
+            <div class="field">
+                <label for="draftFiles">Черновик договора</label>
+                <input type="file" id="draftFiles" multiple
+                       accept="<?= b24_h(implode(',', array_map(static function (string $ext): string {
+                           return '.' . $ext;
+                       }, b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS)))) ?>">
+                <div class="help">
+                    До <?= (int)$draftMaxFiles ?> файлов, каждый до <?= (int)$draftMaxMb ?> МБ.
+                    Форматы: <?= b24_h($draftExtensionsText) ?>.
+                </div>
             </div>
 
             <div class="field">
@@ -582,9 +613,9 @@ header('Cache-Control: no-store');
 
             <div class="row2">
                 <div class="field">
-                    <label for="deadline">Крайний срок</label>
+                    <label for="deadline">Крайний срок *</label>
                     <div class="date-row">
-                        <input type="date" id="deadline" value="<?= b24_h($defaultDeadlineDate) ?>">
+                        <input type="date" id="deadline" value="<?= b24_h($defaultDeadlineDate) ?>" required>
                         <input type="time" id="deadlineTime" value="<?= b24_h($defaultDeadlineTime) ?>">
                     </div>
                     <label class="checkbox" style="margin-top:8px">
@@ -621,10 +652,12 @@ header('Cache-Control: no-store');
                         <button type="button" class="filter is-active" data-filter="active">В работе</button>
                         <button type="button" class="filter" data-filter="review">На проверке</button>
                         <button type="button" class="filter" data-filter="done">Согласовано</button>
+                        <button type="button" class="filter" data-filter="archive">Архив</button>
                     <?php else: ?>
                         <button type="button" class="filter" data-filter="mine-all">Мои все</button>
                         <button type="button" class="filter is-active" data-filter="mine-active">Мои в работе</button>
                         <button type="button" class="filter" data-filter="mine-done">Мои согласованы</button>
+                        <button type="button" class="filter" data-filter="mine-archive">Мои архив</button>
                     <?php endif; ?>
                 </div>
             </div>
@@ -672,6 +705,67 @@ header('Cache-Control: no-store');
                 <?= b24_people_picker('scan-uploaders', $users, $scanUploaderPreselect, [
                     'placeholder' => 'Только инициатор и администраторы',
                 ]) ?>
+            </div>
+
+            <div class="card">
+                <h2>Кто может согласовывать как администратор</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Эти сотрудники могут нажать «Всё верно» на любом договоре вне своей стадии.
+                    Администраторы приложения сами по себе такого права не имеют.
+                </p>
+                <?= b24_people_picker('approve-as-admin', $users, $approveAdminPreselect, [
+                    'placeholder' => 'Никто — только проверяющие по стадиям',
+                ]) ?>
+            </div>
+
+            <div class="card">
+                <h2>Черновики договора</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Сколько файлов можно приложить, их максимальный размер и разрешённые форматы.
+                </p>
+                <div class="row2">
+                    <div class="field">
+                        <label for="draftMaxFiles">Максимум файлов</label>
+                        <input type="number" id="draftMaxFiles" min="1" max="20" value="<?= (int)$draftMaxFiles ?>">
+                    </div>
+                    <div class="field">
+                        <label for="draftMaxMb">Максимум, МБ</label>
+                        <input type="number" id="draftMaxMb" min="1" max="100" value="<?= (int)$draftMaxMb ?>">
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="draftExtensions">Разрешённые форматы</label>
+                    <input type="text" id="draftExtensions" value="<?= b24_h($draftExtensionsText) ?>">
+                    <div class="help">Через запятую, без точек: txt, doc, pdf, zip.</div>
+                    <button type="button" class="btn-ghost" id="resetDraftFormats" style="margin-top:8px">
+                        Вернуть форматы по умолчанию
+                    </button>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>Типы документов</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Список для поля «Тип документа». Ключ — латиницей, без пробелов.
+                </p>
+                <div id="documentTypeRows">
+                    <?php foreach (b24_document_types($settings) as $typeKey => $typeLabel): ?>
+                        <div class="doc-type-row">
+                            <input type="text" data-doc-type-key value="<?= b24_h($typeKey) ?>" placeholder="contract">
+                            <input type="text" data-doc-type-label value="<?= b24_h($typeLabel) ?>" placeholder="Договор">
+                            <button type="button" class="map-remove" data-doc-type-remove title="Удалить">×</button>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+                <button type="button" class="btn-ghost" id="addDocumentType">+ Добавить тип</button>
+                <button type="button" class="btn-ghost" id="resetDocumentTypes">Вернуть по умолчанию</button>
+                <template id="documentTypeTemplate">
+                    <div class="doc-type-row">
+                        <input type="text" data-doc-type-key value="" placeholder="contract">
+                        <input type="text" data-doc-type-label value="" placeholder="Договор">
+                        <button type="button" class="map-remove" data-doc-type-remove title="Удалить">×</button>
+                    </div>
+                </template>
             </div>
 
             <div class="card">
@@ -792,7 +886,7 @@ header('Cache-Control: no-store');
     <?php endif; ?>
 
     <div class="foot">
-        Портал <?= b24_h($domain) ?> · вы <?= b24_h($selfName) ?> (ID <?= $me ?>) ·
+        Вы <?= b24_h($selfName) ?> (ID <?= $me ?>) ·
         токен до <span id="tokenExp" data-ts="<?= $expiresAt ?>">—</span>
         <?php if (!$isAdmin): ?>
             · настройки доступны администраторам приложения
@@ -806,7 +900,7 @@ header('Cache-Control: no-store');
 
 <div class="modal" id="scanModal">
     <div class="modal__box">
-        <h3>Приложить скан договора</h3>
+        <h3 id="scanModalTitle">Приложить скан договора</h3>
         <p class="muted small" style="margin:0 0 12px">
             PDF, JPG или PNG до <?= (int)B24_SCAN_MAX_MB ?> МБ. Файл прикрепится к задаче,
             после этого договор уйдёт проверяющему.
@@ -832,13 +926,19 @@ header('Cache-Control: no-store');
         viewAll: <?= $viewAll ? 'true' : 'false' ?>,
         me: <?= (int)$me ?>,
         titleTemplate: <?= json_encode(B24_TASK_TITLE_TEMPLATE, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
-        documentTypes: <?= json_encode(B24_DOCUMENT_TYPES, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        documentTypes: <?= json_encode(b24_document_types($settings), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
         initiatorName: <?= json_encode($selfName, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
-        companySource: <?= json_encode($companySource, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>
+        companySource: <?= json_encode($companySource, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
+        draftExtensions: <?= json_encode(b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
+        draftMaxFiles: <?= (int)$draftMaxFiles ?>,
+        draftMaxMb: <?= (int)$draftMaxMb ?>,
+        draftDefaultExtensions: <?= json_encode($draftDefaultExtensionsText, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        defaultDocumentTypes: <?= json_encode(b24_normalize_document_types(B24_DOCUMENT_TYPES), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>
     };
 
     var toastTimer = null;
     var confirmId = null;
+    var confirmReplace = false;
 
     function esc(value) {
         return String(value === null || value === undefined ? '' : value)
@@ -1205,6 +1305,7 @@ header('Cache-Control: no-store');
         reset();
 
         return {
+            root: root,
             getIds: getIds,
             refresh: render,
             setLocked: setLocked,
@@ -1436,6 +1537,43 @@ header('Cache-Control: no-store');
 
     var createBtn = document.getElementById('createBtn');
 
+    function fieldContainer(el) {
+        return el && el.closest ? el.closest('.field') : null;
+    }
+
+    function markFieldInvalid(el, invalid) {
+        var field = fieldContainer(el);
+        if (field) {
+            field.classList.toggle('is-invalid', !!invalid);
+        }
+    }
+
+    function clearInvalidFields() {
+        document.querySelectorAll('.field.is-invalid').forEach(function (field) {
+            field.classList.remove('is-invalid');
+        });
+    }
+
+    document.addEventListener('input', function (event) {
+        var field = fieldContainer(event.target);
+        if (field) {
+            field.classList.remove('is-invalid');
+        }
+    });
+    document.addEventListener('change', function (event) {
+        var field = fieldContainer(event.target);
+        if (field) {
+            field.classList.remove('is-invalid');
+        }
+    });
+    document.addEventListener('click', function (event) {
+        var people = event.target.closest ? event.target.closest('.people') : null;
+        var field = people ? fieldContainer(people) : null;
+        if (field) {
+            field.classList.remove('is-invalid');
+        }
+    });
+
     if (createBtn) {
         createBtn.addEventListener('click', function () {
             hideMsg('createMsg');
@@ -1446,31 +1584,62 @@ header('Cache-Control: no-store');
             var documentType = document.getElementById('documentType').value;
             var description = document.getElementById('description').value.trim();
 
-            if (company === '') {
-                showMsg('createMsg', 'Укажите название компании.', 'err');
-                return;
+            var deadlineInput = document.getElementById('deadline');
+            var descriptionInput = document.getElementById('description');
+
+            clearInvalidFields();
+            var firstInvalid = null;
+            function requireField(el, ok) {
+                if (!ok) {
+                    markFieldInvalid(el, true);
+                    if (!firstInvalid) {
+                        firstInvalid = el;
+                    }
+                }
             }
-            if (!documentType) {
-                showMsg('createMsg', 'Выберите тип документа.', 'err');
-                return;
-            }
+
+            requireField(companyInput, company !== '');
+            requireField(document.getElementById('documentType'), documentType !== '');
+            requireField(descriptionInput, description !== '');
+            requireField(pickers.executors ? pickers.executors.root : null, executors.length > 0);
+            requireField(deadlineInput, deadlineInput.value !== '');
 
             var taskTitle = editTaskTitle && editTaskTitle.checked
                 ? taskTitleInput.value.trim()
                 : '';
-            if (editTaskTitle && editTaskTitle.checked && taskTitle === '') {
-                showMsg('createMsg', 'Укажите название задачи или снимите галочку.', 'err');
-                taskTitleInput.focus();
+            if (editTaskTitle && editTaskTitle.checked) {
+                requireField(taskTitleInput, taskTitle !== '');
+            }
+
+            if (firstInvalid) {
+                showMsg('createMsg', 'Заполните обязательные поля, выделенные красным.', 'err');
+                if (firstInvalid.focus) {
+                    firstInvalid.focus();
+                }
                 return;
             }
 
-            if (description === '') {
-                showMsg('createMsg', 'Заполните описание задачи.', 'err');
-                document.getElementById('description').focus();
+            var draftInput = document.getElementById('draftFiles');
+            var draftFiles = draftInput && draftInput.files
+                ? Array.prototype.slice.call(draftInput.files)
+                : [];
+            if (draftFiles.length > APP.draftMaxFiles) {
+                showMsg('createMsg', 'Можно приложить не больше ' + APP.draftMaxFiles + ' файлов черновика.', 'err');
                 return;
             }
-            if (!executors.length) {
-                showMsg('createMsg', 'Выберите исполнителя.', 'err');
+            for (var d = 0; d < draftFiles.length; d++) {
+                var draftExt = (draftFiles[d].name.split('.').pop() || '').toLowerCase();
+                if (APP.draftExtensions.indexOf(draftExt) === -1) {
+                    showMsg('createMsg', 'Формат файла «' + draftFiles[d].name + '» не разрешён. Можно документы и ZIP.', 'err');
+                    return;
+                }
+                if (draftFiles[d].size > APP.draftMaxMb * 1024 * 1024) {
+                    showMsg('createMsg', 'Файл «' + draftFiles[d].name + '» больше ' + APP.draftMaxMb + ' МБ.', 'err');
+                    return;
+                }
+            }
+
+            if (!window.confirm('Отправить задачу на согласование?')) {
                 return;
             }
 
@@ -1482,6 +1651,10 @@ header('Cache-Control: no-store');
             body.append('document_type', documentType);
             body.append('task_title', taskTitle);
             body.append('description', description);
+
+            for (var i = 0; i < draftFiles.length; i++) {
+                body.append('draft_files[]', draftFiles[i]);
+            }
             body.append('executors', executors.join(','));
             body.append('auditors', auditors.join(','));
             body.append('deadline', document.getElementById('deadline').value);
@@ -1525,6 +1698,9 @@ header('Cache-Control: no-store');
                     }
                     updateTaskTitle();
                     document.getElementById('description').value = '';
+                    document.getElementById('deadline').value = '';
+                    var draftReset = document.getElementById('draftFiles');
+                    if (draftReset) draftReset.value = '';
                     document.getElementById('urgentTask').checked = false;
                     if (pickers.executors) {
                         pickers.executors.reset();
@@ -1664,11 +1840,13 @@ header('Cache-Control: no-store');
             var show = true;
 
             if (baseFilter === 'active') {
-                show = status !== 'approved';
+                show = status !== 'approved' && status !== 'archived';
             } else if (baseFilter === 'review') {
                 show = status === 'on_review';
             } else if (baseFilter === 'done') {
                 show = status === 'approved';
+            } else if (baseFilter === 'archive') {
+                show = status === 'archived';
             }
 
             if (mineOnly && !mine) {
@@ -1733,6 +1911,10 @@ header('Cache-Control: no-store');
 
         if (action === 'confirm') {
             confirmId = id;
+            confirmReplace = button.getAttribute('data-replace') === '1';
+            document.getElementById('scanModalTitle').textContent = confirmReplace
+                ? 'Изменить скан договора'
+                : 'Приложить скан договора';
             document.getElementById('scanFile').value = '';
             hideMsg('scanMsg');
             document.getElementById('scanModal').classList.add('is-open');
@@ -1768,6 +1950,23 @@ header('Cache-Control: no-store');
                         throw new Error(data.error);
                     }
                     toast('Договор возвращён на доработку');
+                    refreshContracts();
+                })
+                .catch(function (error) {
+                    toast(error.message, true);
+                });
+        }
+
+        if (action === 'archive') {
+            if (!window.confirm('Отправить договор в архив?')) {
+                return;
+            }
+            postAction('archive_contract', {contract_id: id})
+                .then(function (data) {
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+                    toast('Договор отправлен в архив');
                     refreshContracts();
                 })
                 .catch(function (error) {
@@ -1818,6 +2017,11 @@ header('Cache-Control: no-store');
         if (!confirmId) {
             return;
         }
+        if (!window.confirm(confirmReplace
+            ? 'Заменить скан и отправить договор на проверку?'
+            : 'Приложить скан и отправить договор на проверку?')) {
+            return;
+        }
 
         var submit = document.getElementById('scanSubmit');
         submit.disabled = true;
@@ -1846,8 +2050,11 @@ header('Cache-Control: no-store');
                 if (data.warning) {
                     toast(data.warning, true);
                 } else {
-                    toast('Скан приложен, договор у проверяющего');
+                    toast(confirmReplace
+                        ? 'Скан заменён, договор снова у проверяющего'
+                        : 'Скан приложен, договор у проверяющего');
                 }
+                confirmReplace = false;
                 refreshContracts();
             })
             .catch(function (error) {
@@ -1890,6 +2097,48 @@ header('Cache-Control: no-store');
 
     var saveSettings = document.getElementById('saveSettings');
     if (saveSettings) {
+        var documentTypeRows = document.getElementById('documentTypeRows');
+        var addDocumentType = document.getElementById('addDocumentType');
+        var resetDocumentTypes = document.getElementById('resetDocumentTypes');
+
+        if (addDocumentType && documentTypeRows) {
+            addDocumentType.addEventListener('click', function () {
+                var template = document.getElementById('documentTypeTemplate');
+                documentTypeRows.appendChild(template.content.cloneNode(true));
+            });
+        }
+        if (resetDocumentTypes && documentTypeRows) {
+            resetDocumentTypes.addEventListener('click', function () {
+                if (!window.confirm('Вернуть типы документов по умолчанию?')) {
+                    return;
+                }
+                documentTypeRows.innerHTML = '';
+                var template = document.getElementById('documentTypeTemplate');
+                Object.keys(APP.defaultDocumentTypes || {}).forEach(function (key) {
+                    var fragment = template.content.cloneNode(true);
+                    var row = fragment.querySelector('.doc-type-row');
+                    row.querySelector('[data-doc-type-key]').value = key;
+                    row.querySelector('[data-doc-type-label]').value = APP.defaultDocumentTypes[key];
+                    documentTypeRows.appendChild(fragment);
+                });
+            });
+        }
+        document.addEventListener('click', function (event) {
+            var remove = event.target.closest ? event.target.closest('[data-doc-type-remove]') : null;
+            if (remove && remove.parentNode) {
+                remove.parentNode.parentNode.removeChild(remove.parentNode);
+            }
+        });
+
+        var resetDraftFormats = document.getElementById('resetDraftFormats');
+        if (resetDraftFormats) {
+            resetDraftFormats.addEventListener('click', function () {
+                if (!window.confirm('Вернуть форматы черновиков по умолчанию?')) {
+                    return;
+                }
+                document.getElementById('draftExtensions').value = APP.draftDefaultExtensions;
+            });
+        }
         var addMapRow = document.getElementById('addMapRow');
         if (addMapRow) {
             addMapRow.addEventListener('click', function () {
@@ -1911,6 +2160,7 @@ header('Cache-Control: no-store');
             var auditors = pickers['default-auditors'] ? pickers['default-auditors'].getIds() : [];
             var viewAll = pickers['view-all'] ? pickers['view-all'].getIds() : [];
             var scanUploaders = pickers['scan-uploaders'] ? pickers['scan-uploaders'].getIds() : [];
+            var approveAdmins = pickers['approve-as-admin'] ? pickers['approve-as-admin'].getIds() : [];
 
             var defaultApprovers = [];
             document.querySelectorAll('#defaultApproverRows .default-approver-row').forEach(function (row) {
@@ -1931,12 +2181,26 @@ header('Cache-Control: no-store');
                 }
             });
 
+            var documentTypes = [];
+            document.querySelectorAll('#documentTypeRows .doc-type-row').forEach(function (row) {
+                var typeKey = row.querySelector('[data-doc-type-key]').value.trim();
+                var typeLabel = row.querySelector('[data-doc-type-label]').value.trim();
+                if (typeKey !== '' && typeLabel !== '') {
+                    documentTypes.push({key: typeKey, label: typeLabel});
+                }
+            });
+
             var body = new FormData();
             body.append('action', 'save_settings');
             body.append('page_token', APP.pageToken);
             body.append('auditors', auditors.join(','));
             body.append('view_all', viewAll.join(','));
             body.append('scan_uploaders', scanUploaders.join(','));
+            body.append('approve_as_admin', approveAdmins.join(','));
+            body.append('draft_max_files', document.getElementById('draftMaxFiles').value || '5');
+            body.append('draft_max_mb', document.getElementById('draftMaxMb').value || '10');
+            body.append('draft_extensions', document.getElementById('draftExtensions').value || '');
+            body.append('document_types', JSON.stringify(documentTypes));
             body.append('approvers_as_auditors', document.getElementById('approversAsAuditors').checked ? '1' : '0');
             body.append('default_approvers', JSON.stringify(defaultApprovers));
             body.append('maps', JSON.stringify(maps));
@@ -1976,13 +2240,6 @@ header('Cache-Control: no-store');
         if (!deadline) {
             return;
         }
-
-        var date = new Date();
-        date.setDate(date.getDate() + 5);
-        while (date.getDay() === 0 || date.getDay() === 6) {
-            date.setDate(date.getDate() + 1);
-        }
-        deadline.value = date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
 
         if (deadlineTime && !deadlineTime.value) {
             deadlineTime.value = '16:50';

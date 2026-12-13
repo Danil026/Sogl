@@ -75,12 +75,14 @@ function b24_action_create_contract(): void
         'urgent'      => (string)($_POST['urgent'] ?? '0'),
     ];
 
-    $result = b24_user_mutate($token, function (array &$ctx) use ($input) {
+    $draftFiles = b24_normalize_uploaded_files($_FILES['draft_files'] ?? null);
+
+    $result = b24_user_mutate($token, function (array &$ctx) use ($input, $draftFiles) {
         $usersById = [];
-        foreach (b24_all_users($ctx) as $user) {
+        foreach (b24_all_users($ctx, true) as $user) {
             $usersById[(int)($user['ID'] ?? 0)] = $user;
         }
-        return b24_contract_create($ctx, $input, $usersById);
+        return b24_contract_create($ctx, $input, $usersById, $draftFiles);
     });
 
     if ($result === null) {
@@ -168,6 +170,25 @@ function b24_action_reject_contract(): void
     b24_json(['success' => true, 'contract' => $result['contract']]);
 }
 
+function b24_action_archive_contract(): void
+{
+    $token = (string)($_POST['page_token'] ?? '');
+    $contractId = (string)($_POST['contract_id'] ?? '');
+
+    $result = b24_user_mutate($token, function (array &$ctx) use ($contractId) {
+        return b24_contract_archive($ctx, $contractId);
+    });
+
+    if ($result === null) {
+        b24_json(['error' => 'Сессия приложения истекла. Переоткройте приложение.'], 401);
+    }
+    if (isset($result['error'])) {
+        b24_json(['error' => $result['error']], 422);
+    }
+
+    b24_json(['success' => true, 'contract' => $result['contract']]);
+}
+
 /* ==================================================================
  * Обновление таблицы договоров
  * ================================================================== */
@@ -233,6 +254,11 @@ function b24_action_save_settings(): void
         $defaultApprovers = b24_normalize_approvers([['id' => (int)$_POST['approver'], 'stage' => 1]]);
     }
 
+    $documentTypes = json_decode((string)($_POST['document_types'] ?? '[]'), true);
+    if (!is_array($documentTypes)) {
+        $documentTypes = [];
+    }
+
     $saved = b24_save_settings([
         'default_auditors'  => b24_ids((string)($_POST['auditors'] ?? '')),
         'default_approver'  => (int)($_POST['approver'] ?? 0),
@@ -240,7 +266,12 @@ function b24_action_save_settings(): void
         'approvers'         => $approvers,
         'view_all'          => b24_ids((string)($_POST['view_all'] ?? '')),
         'scan_uploaders'    => b24_ids((string)($_POST['scan_uploaders'] ?? '')),
+        'approve_as_admin'  => b24_ids((string)($_POST['approve_as_admin'] ?? '')),
         'approvers_as_auditors' => !empty($_POST['approvers_as_auditors']),
+        'draft_max_files'   => (int)($_POST['draft_max_files'] ?? 5),
+        'draft_max_mb'      => (int)($_POST['draft_max_mb'] ?? 10),
+        'draft_extensions'  => (string)($_POST['draft_extensions'] ?? ''),
+        'document_types'    => $documentTypes,
     ]);
 
     if (!$saved) {
@@ -262,7 +293,12 @@ function b24_action_setup_registry(): void
         if (!b24_is_admin((int)$ctx['user_id'])) {
             return ['error' => 'Только администратор приложения может создать реестр.', 'code' => 'FORBIDDEN'];
         }
-        return b24_registry_ensure($ctx);
+        $result = b24_registry_ensure($ctx);
+        $scanFolderId = b24_scan_ensure_folder($ctx);
+        $tempScanFolderId = b24_scan_ensure_temp_folder($ctx, false, $scanFolderId);
+        $result['scan_folder'] = $scanFolderId;
+        $result['scan_temp_folder'] = $tempScanFolderId;
+        return $result;
     });
 
     if ($result === null) {

@@ -157,6 +157,18 @@ if (!defined('B24_VIEW_ALL_IDS')) {
     );
 }
 
+/* Кто может согласовывать договоры как администратор (вне стадий).
+ * Администраторы приложения сами по себе такого права больше не имеют. */
+if (!defined('B24_APPROVE_AS_ADMIN_IDS')) {
+    $b24ApproveAdminEnv = getenv('B24_APPROVE_AS_ADMIN_IDS');
+    define(
+        'B24_APPROVE_AS_ADMIN_IDS',
+        $b24ApproveAdminEnv !== false && trim($b24ApproveAdminEnv) !== ''
+            ? array_values(array_filter(array_map('intval', explode(',', $b24ApproveAdminEnv))))
+            : []
+    );
+}
+
 /* Кто может приложить скан вместо инициатора (например, если он уволился).
  * Список задаётся в админке; здесь — начальное значение. */
 if (!defined('B24_SCAN_UPLOADER_IDS')) {
@@ -277,6 +289,8 @@ if (!defined('B24_REGISTRY_FIELDS')) {
         'task'         => '', // например PROPERTY_108
         'approver'     => '', // например PROPERTY_109
         'scan'         => '', // например PROPERTY_110
+        'scan_final'   => '', // например PROPERTY_113
+        'draft_files'  => '', // например PROPERTY_114
     ]);
 }
 if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
@@ -293,6 +307,8 @@ if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
         'task'         => 'url',
         'approver'     => 'text',
         'scan'         => 'url',
+        'scan_final'   => 'disk',
+        'draft_files'  => 'disk_files',
     ]);
 }
 /* Формат значения «Компания CRM»: prefix (CO_123) или id (123).
@@ -315,8 +331,28 @@ if (!defined('B24_SCAN_FOLDER_ID')) {
 if (!defined('B24_SCAN_FOLDER_NAME')) {
     define('B24_SCAN_FOLDER_NAME', 'Сканы договоров');
 }
+if (!defined('B24_SCAN_TEMP_FOLDER_ID')) {
+    $b24ScanTempFolderEnv = getenv('B24_SCAN_TEMP_FOLDER_ID');
+    define('B24_SCAN_TEMP_FOLDER_ID', $b24ScanTempFolderEnv !== false ? (int)$b24ScanTempFolderEnv : 0);
+}
+if (!defined('B24_SCAN_TEMP_FOLDER_NAME')) {
+    define('B24_SCAN_TEMP_FOLDER_NAME', 'Сканы (черновики)');
+}
+
+/* Черновики договора: не более 5 файлов, только документы и ZIP. */
+if (!defined('B24_DRAFT_MAX_FILES')) {
+    define('B24_DRAFT_MAX_FILES', 5);
+}
+if (!defined('B24_DRAFT_MAX_MB')) {
+    define('B24_DRAFT_MAX_MB', 10);
+}
+if (!defined('B24_DRAFT_EXTENSIONS')) {
+    define('B24_DRAFT_EXTENSIONS', [
+        'txt', 'doc', 'docx', 'rtf', 'odt', 'pdf', 'xls', 'xlsx', 'csv', 'zip',
+    ]);
+}
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '3.3');
+    define('B24_APP_VERSION', '4.2');
 }
 
 /* ------------------------------------------------------------------

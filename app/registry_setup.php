@@ -44,6 +44,8 @@ function b24_registry_schema(): array
         'scan'         => ['NAME' => 'Скан договора',   'TYPE' => 'S',           'CODE' => 'SCAN',        'SORT' => 900],
         'document_type' => ['NAME' => 'Тип документа',  'TYPE' => 'S',           'CODE' => 'DOCUMENT_TYPE','SORT' => 120],
         'contract_json' => ['NAME' => 'Служебные данные','TYPE' => 'S',          'CODE' => 'CONTRACT_JSON','SORT' => 950],
+        'scan_final'   => ['NAME' => 'Скан (файл)',     'TYPE' => 'S:DiskFile',  'CODE' => 'SCAN_FINAL',  'SORT' => 910],
+        'draft_files'  => ['NAME' => 'Черновик договора','TYPE' => 'S:DiskFile', 'CODE' => 'DRAFT_FILES', 'SORT' => 920, 'MULTIPLE' => 'Y'],
     ];
 }
 
@@ -179,7 +181,7 @@ function b24_registry_ensure_fields(array &$ctx, int $iblockId, array &$errors):
                 'TYPE'        => (string)$def['TYPE'],
                 'CODE'        => $code,
                 'SORT'        => (int)$def['SORT'],
-                'MULTIPLE'    => 'N',
+                'MULTIPLE'    => (string)($def['MULTIPLE'] ?? 'N'),
                 'IS_REQUIRED' => 'N',
             ],
         ]);

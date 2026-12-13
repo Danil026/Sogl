@@ -31,6 +31,7 @@ function b24_status_label(string $status): string
         'on_review'  => 'На проверке',
         'approved'   => 'Согласовано',
         'rejected'   => 'Возвращено',
+        'archived'   => 'Архив',
     ];
     return $map[$status] ?? $status;
 }
@@ -42,6 +43,7 @@ function b24_status_class(string $status): string
         'on_review'  => 'review',
         'approved'   => 'ok',
         'rejected'   => 'bad',
+        'archived'   => 'wait',
     ];
     return $map[$status] ?? 'wait';
 }
@@ -152,7 +154,7 @@ function b24_contract_can_approve(array $contract, int $viewerId): bool
     if ($stage <= 0) {
         return false;
     }
-    if (b24_is_admin($viewerId)) {
+    if (b24_can_approve_as_admin($viewerId)) {
         return true;
     }
     foreach (b24_contract_approvers($contract) as $approver) {
@@ -234,6 +236,7 @@ function b24_contract_from_element(array $element): ?array
             'На проверке' => 'on_review',
             'Согласовано' => 'approved',
             'Возвращено'  => 'rejected',
+            'Архив'       => 'archived',
         ];
         $statusLabel = $read('status');
         $contract = [
@@ -253,7 +256,7 @@ function b24_contract_from_element(array $element): ?array
         }
         $typeLabel = $read('document_type');
         if ($typeLabel !== '') {
-            $typeKey = array_search($typeLabel, (array)B24_DOCUMENT_TYPES, true);
+            $typeKey = array_search($typeLabel, b24_document_types(), true);
             if ($typeKey !== false) {
                 $contract['document_type'] = (string)$typeKey;
                 $contract['document_type_label'] = $typeLabel;
@@ -490,16 +493,36 @@ function b24_registry_payload(array $contract): array
                 }
                 break;
 
+            case 'scan_final':
+                $value = ((string)($contract['status'] ?? '') === 'approved'
+                    && (int)($contract['scan_file_id'] ?? 0) > 0)
+                    ? 'n' . (int)$contract['scan_file_id']
+                    : '';
+                break;
+
+            case 'draft_files':
+                $ids = array_merge(
+                    (array)($contract['draft_file_ids'] ?? []),
+                    (int)($contract['final_file_id'] ?? 0) > 0 ? [(int)$contract['final_file_id']] : []
+                );
+                $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+                $value = array_map(static function (int $id): string {
+                    return 'n' . $id;
+                }, $ids);
+                break;
+
             default:
                 $value = (string)($contract[$key] ?? '');
                 break;
         }
 
-        if ($value === '' || $value === 0) {
+        if ($value === '' || $value === 0 || $value === []) {
             continue;
         }
 
-        if ($format === 'users' && is_array($value)) {
+        if ($format === 'disk_files' && is_array($value)) {
+            $fields[(string)$field] = array_values(array_map('strval', $value));
+        } elseif ($format === 'users' && is_array($value)) {
             $fields[(string)$field] = array_map('strval', $value);
         } else {
             $fields[(string)$field] = (string)$value;
@@ -617,7 +640,7 @@ function b24_registry_patch_from_element(array $contract, array $element): array
 
     $typeLabel = $read('document_type');
     if ($typeLabel !== '') {
-        $typeKey = array_search($typeLabel, (array)B24_DOCUMENT_TYPES, true);
+        $typeKey = array_search($typeLabel, b24_document_types(), true);
         if ($typeKey !== false) {
             $patch['document_type'] = (string)$typeKey;
             $patch['document_type_label'] = $typeLabel;
@@ -629,6 +652,7 @@ function b24_registry_patch_from_element(array $contract, array $element): array
         'На проверке' => 'on_review',
         'Согласовано' => 'approved',
         'Возвращено'  => 'rejected',
+        'Архив'       => 'archived',
     ];
     $statusLabel = $read('status');
     if (isset($statusMap[$statusLabel]) && $statusMap[$statusLabel] !== (string)($contract['status'] ?? '')) {
@@ -833,7 +857,7 @@ function b24_registry_delete(array &$ctx, int $elementId): void
  *
  * @return array{contract?:array, error?:string}
  */
-function b24_contract_create(array &$ctx, array $input, array $usersById): array
+function b24_contract_create(array &$ctx, array $input, array $usersById, array $draftFiles = []): array
 {
     $company = trim((string)($input['company'] ?? ''));
     $companyId = (int)($input['company_id'] ?? 0);
@@ -864,7 +888,7 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
         return ['error' => 'Укажите название компании.'];
     }
 
-    $documentTypes = (array)B24_DOCUMENT_TYPES;
+    $documentTypes = b24_document_types();
     if ($documentType === '' || !isset($documentTypes[$documentType])) {
         return ['error' => 'Выберите тип документа.'];
     }
@@ -879,6 +903,40 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     if (!b24_registry_enabled()) {
         return ['error' => 'Реестр договоров не настроен (B24_REGISTRY_IBLOCK_ID = 0). Создайте список в настройках.'];
     }
+    if ($deadline === '') {
+        return ['error' => 'Укажите крайний срок.'];
+    }
+    if (!preg_match('~^\d{4}-\d{2}-\d{2}$~', $deadline)) {
+        return ['error' => 'Крайний срок указан в неверном формате.'];
+    }
+
+    $draftFiles = array_values(array_filter($draftFiles, static function ($file): bool {
+        return is_array($file) && (int)($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE;
+    }));
+    $draftSettings = b24_settings();
+    $draftMaxFiles = (int)($draftSettings['draft_max_files'] ?? B24_DRAFT_MAX_FILES);
+    $draftMaxMb = (int)($draftSettings['draft_max_mb'] ?? B24_DRAFT_MAX_MB);
+    $draftAllowed = b24_parse_extensions($draftSettings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS);
+
+    if (count($draftFiles) > $draftMaxFiles) {
+        return ['error' => 'Можно приложить не больше ' . $draftMaxFiles . ' файлов черновика.'];
+    }
+    foreach ($draftFiles as $draftFile) {
+        $draftName = (string)($draftFile['name'] ?? '');
+        if (!b24_draft_allowed($draftName, $draftAllowed)) {
+            return ['error' => 'Формат файла «' . $draftName . '» не разрешён. '
+                . 'Можно прикладывать документы и ZIP.'];
+        }
+        if ((int)($draftFile['error'] ?? UPLOAD_ERR_OK) !== UPLOAD_ERR_OK) {
+            return ['error' => 'Файл «' . $draftName . '» не загрузился.'];
+        }
+        if ((int)($draftFile['size'] ?? 0) <= 0) {
+            return ['error' => 'Файл «' . $draftName . '» пустой.'];
+        }
+        if ((int)$draftFile['size'] > $draftMaxMb * 1024 * 1024) {
+            return ['error' => 'Файл «' . $draftName . '» больше ' . $draftMaxMb . ' МБ.'];
+        }
+    }
 
     $initiatorId = (int)$ctx['user_id'];
     $responsibleId = (int)$executors[0];
@@ -892,6 +950,25 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     }
     if (!$approvers) {
         return ['error' => 'Выберите проверяющего.'];
+    }
+
+    // Уволенных сотрудников нельзя ставить ни исполнителем, ни наблюдателем,
+    // ни проверяющим: иначе Битрикс24 отклонит создание задачи.
+    $isActive = static function (int $id) use ($usersById): bool {
+        return $id > 0 && isset($usersById[$id]);
+    };
+    foreach ($executors as $executorId) {
+        if (!$isActive((int)$executorId)) {
+            return ['error' => 'Сотрудник №' . (int)$executorId . ' уволен или недоступен. Выберите другого исполнителя.'];
+        }
+    }
+    $auditors = array_values(array_filter($auditors, $isActive));
+    $accomplices = array_values(array_filter($accomplices, $isActive));
+    $approvers = array_values(array_filter($approvers, static function (array $approver) use ($isActive): bool {
+        return $isActive((int)$approver['id']);
+    }));
+    if (!$approvers) {
+        return ['error' => 'Все проверяющие уволены или недоступны. Назначьте активного проверяющего в настройках.'];
     }
 
     if (!preg_match('~^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$~', $deadlineIso)) {
@@ -1037,6 +1114,9 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
         'scan_url'            => '',
         'scan_name'           => '',
         'scan_at'             => '',
+        'draft_file_ids'      => [],
+        'draft_file_names'    => [],
+        'final_file_id'       => 0,
         'approved_at'         => '',
         'approved_by'         => 0,
         'reject_reason'       => '',
@@ -1088,6 +1168,8 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
     $contract['task_id'] = (int)$taskId;
     $contract['task_path'] = $taskPath;
     $contract['task_link'] = $scheme . '://' . $domain . $taskPath;
+
+    $draftWarnings = b24_upload_draft_files($ctx, (int)$taskId, $draftFiles, $contract);
     b24_registry_update($ctx, $contract);
 
     b24_log('tasks.task.add: создана', [
@@ -1106,7 +1188,9 @@ function b24_contract_create(array &$ctx, array $input, array $usersById): array
         'registry' => $contract['registry_element_id'],
     ]);
 
-    return ['contract' => $contract];
+    return $draftWarnings
+        ? ['contract' => $contract, 'warning' => implode(' ', $draftWarnings)]
+        : ['contract' => $contract];
 }
 
 /* ==================================================================
@@ -1263,6 +1347,31 @@ function b24_contract_approve(array &$ctx, string $contractId): array
         return ['contract' => $contract, 'finished' => false];
     }
 
+    // Копируем итоговый договор в конечную папку с суффиксом «_согласован»
+    // и добавляем его к черновикам задачи и реестра.
+    if ((int)B24_SCAN_FOLDER_ID > 0 && (int)($contract['scan_file_id'] ?? 0) > 0) {
+        $finalFileId = b24_copy_final_contract(
+            $ctx,
+            (int)$contract['scan_file_id'],
+            (string)($contract['scan_name'] ?? 'dogovor'),
+            (int)B24_SCAN_FOLDER_ID
+        );
+        if ($finalFileId > 0) {
+            $contract['final_file_id'] = $finalFileId;
+            $contract['draft_file_ids'][] = $finalFileId;
+            $contract['draft_file_names'][] = b24_final_file_name((string)($contract['scan_name'] ?? 'dogovor'));
+            $attachWarning = b24_attach_scan($ctx, (int)$contract['task_id'], $finalFileId);
+            if ($attachWarning !== null) {
+                b24_log('final file attach: ошибка', ['error' => $attachWarning, 'file' => $finalFileId]);
+            }
+        }
+    }
+
+    // Скан был во временной папке — переносим в конечную.
+    if ((int)B24_SCAN_FOLDER_ID > 0 && (int)($contract['scan_file_id'] ?? 0) > 0) {
+        b24_move_scan($ctx, (int)$contract['scan_file_id'], (int)B24_SCAN_FOLDER_ID);
+    }
+
     b24_complete_task($ctx, (int)$contract['task_id']);
 
     $contract['status'] = 'approved';
@@ -1320,6 +1429,43 @@ function b24_contract_reject(array &$ctx, string $contractId, string $reason): a
     return ['contract' => $contract];
 }
 
+function b24_contract_archive(array &$ctx, string $contractId): array
+{
+    $contract = b24_contract_get($contractId);
+    if ($contract === null) {
+        return ['error' => 'Договор не найден.'];
+    }
+
+    $viewerId = (int)$ctx['user_id'];
+    $isAdmin = b24_is_admin($viewerId);
+    if (!b24_contract_can_archive($contract, $viewerId, $isAdmin)) {
+        return ['error' => 'Отправить договор в архив может инициатор, администратор или сотрудник из списка «Кто может прикладывать скан».'];
+    }
+
+    $previousStatus = (string)($contract['status'] ?? 'discussion');
+    $contract['status'] = 'archived';
+    $contract['archived_at'] = date('c');
+    $contract['archived_by'] = $viewerId;
+    $contract['updated_at'] = date('c');
+    $contract['history'][] = [
+        'at'     => date('c'),
+        'by'     => $viewerId,
+        'action' => 'archived',
+        'note'   => '',
+    ];
+
+    if ($previousStatus !== 'approved') {
+        b24_complete_task($ctx, (int)($contract['task_id'] ?? 0));
+    }
+
+    b24_registry_update($ctx, $contract);
+    b24_contract_save($contract);
+
+    b24_log('contract: отправлен в архив', ['id' => $contract['id'], 'by' => $viewerId]);
+
+    return ['contract' => $contract];
+}
+
 /* ==================================================================
  * Доступ и вывод списка
  * ================================================================== */
@@ -1364,6 +1510,16 @@ function b24_contract_can_confirm(array $contract, int $viewerId, bool $isAdmin)
     }
     return $isAdmin
         || (int)$contract['initiator_id'] === $viewerId
+        || b24_can_upload_scan($viewerId);
+}
+
+function b24_contract_can_archive(array $contract, int $viewerId, bool $isAdmin): bool
+{
+    if ((string)($contract['status'] ?? '') === 'archived') {
+        return false;
+    }
+    return $isAdmin
+        || (int)($contract['initiator_id'] ?? 0) === $viewerId
         || b24_can_upload_scan($viewerId);
 }
 
@@ -1444,16 +1600,27 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $actions = [];
 
     if (b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
-        $confirmLabel = (int)($contract['initiator_id'] ?? 0) === $viewerId
-            ? 'Подтвердить согласование'
-            : 'Приложить скан';
-        $actions[] = '<button type="button" class="btn-small btn-confirm" data-action="confirm" data-id="'
-            . b24_h($id) . '">' . $confirmLabel . '</button>';
+        $replaceScan = $status === 'rejected';
+        if ($replaceScan) {
+            $confirmLabel = 'Изменить скан';
+        } else {
+            $confirmLabel = (int)($contract['initiator_id'] ?? 0) === $viewerId
+                ? 'Подтвердить согласование'
+                : 'Приложить скан';
+        }
+        $actions[] = '<button type="button" class="btn-small btn-confirm" data-action="confirm"'
+            . ($replaceScan ? ' data-replace="1"' : '')
+            . ' data-id="' . b24_h($id) . '">' . $confirmLabel . '</button>';
     }
 
     if (b24_contract_can_approve($contract, $viewerId)) {
         $actions[] = '<button type="button" class="btn-small btn-ok" data-action="approve" data-id="' . b24_h($id) . '">Всё верно</button>';
         $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="reject" data-id="' . b24_h($id) . '">Вернуть</button>';
+    }
+
+    if (b24_contract_can_archive($contract, $viewerId, $isAdmin)) {
+        $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="archive" data-id="'
+            . b24_h($id) . '">В архив</button>';
     }
 
     if ($scanUrl !== '') {

@@ -1194,6 +1194,24 @@ function b24_can_upload_scan(int $userId, ?array $settings = null): bool
     return in_array($userId, b24_ids($settings['scan_uploaders'] ?? []), true);
 }
 
+/**
+ * Может ли сотрудник согласовывать вне своей стадии (как администратор).
+ */
+function b24_can_approve_as_admin(int $userId, ?array $settings = null): bool
+{
+    if ($userId <= 0) {
+        return false;
+    }
+    static $cached = null;
+    if ($settings === null) {
+        if ($cached === null) {
+            $cached = b24_settings();
+        }
+        $settings = $cached;
+    }
+    return in_array($userId, b24_ids($settings['approve_as_admin'] ?? []), true);
+}
+
 function b24_settings_file(): string
 {
     return b24_storage_dir() . '/settings.json';
@@ -1213,7 +1231,12 @@ function b24_settings(): array
         'approvers'         => [],
         'view_all'          => b24_ids(B24_VIEW_ALL_IDS),
         'scan_uploaders'    => b24_ids(B24_SCAN_UPLOADER_IDS),
+        'approve_as_admin'  => b24_ids(B24_APPROVE_AS_ADMIN_IDS),
         'approvers_as_auditors' => (bool)B24_APPROVERS_AS_AUDITORS,
+        'draft_max_files'   => (int)B24_DRAFT_MAX_FILES,
+        'draft_max_mb'      => (int)B24_DRAFT_MAX_MB,
+        'draft_extensions'  => b24_parse_extensions(B24_DRAFT_EXTENSIONS),
+        'document_types'    => b24_normalize_document_types(B24_DOCUMENT_TYPES),
     ];
 
     $saved = b24_read_json(b24_settings_file());
@@ -1241,6 +1264,24 @@ function b24_settings(): array
     }
     if (isset($saved['scan_uploaders'])) {
         $settings['scan_uploaders'] = b24_ids($saved['scan_uploaders']);
+    }
+    if (isset($saved['approve_as_admin'])) {
+        $settings['approve_as_admin'] = b24_ids($saved['approve_as_admin']);
+    }
+    if (isset($saved['draft_max_files'])) {
+        $settings['draft_max_files'] = max(1, min(20, (int)$saved['draft_max_files']));
+    }
+    if (isset($saved['draft_max_mb'])) {
+        $settings['draft_max_mb'] = max(1, min(100, (int)$saved['draft_max_mb']));
+    }
+    if (isset($saved['draft_extensions'])) {
+        $extensions = b24_parse_extensions($saved['draft_extensions']);
+        if ($extensions) {
+            $settings['draft_extensions'] = $extensions;
+        }
+    }
+    if (isset($saved['document_types'])) {
+        $settings['document_types'] = b24_normalize_document_types($saved['document_types']);
     }
     if (isset($saved['approvers_as_auditors'])) {
         $settings['approvers_as_auditors'] = (bool)$saved['approvers_as_auditors'];
@@ -1274,7 +1315,12 @@ function b24_save_settings(array $settings): bool
         'approvers'         => [],
         'view_all'          => b24_ids($settings['view_all'] ?? []),
         'scan_uploaders'    => b24_ids($settings['scan_uploaders'] ?? []),
+        'approve_as_admin'  => b24_ids($settings['approve_as_admin'] ?? []),
         'approvers_as_auditors' => !empty($settings['approvers_as_auditors']),
+        'draft_max_files'   => max(1, min(20, (int)($settings['draft_max_files'] ?? B24_DRAFT_MAX_FILES))),
+        'draft_max_mb'      => max(1, min(100, (int)($settings['draft_max_mb'] ?? B24_DRAFT_MAX_MB))),
+        'draft_extensions'  => b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS) ?: b24_parse_extensions(B24_DRAFT_EXTENSIONS),
+        'document_types'    => b24_normalize_document_types($settings['document_types'] ?? B24_DOCUMENT_TYPES),
     ];
 
     if (isset($settings['approvers']) && is_array($settings['approvers'])) {
@@ -1521,13 +1567,17 @@ function b24_scan_config_file(): string
     return b24_storage_dir() . '/config.scan.php';
 }
 
-function b24_scan_write_config(int $folderId): void
+function b24_scan_write_config(int $folderId, ?int $tempFolderId = null): void
 {
     $folderId = max(0, $folderId);
+    $tempFolderId = $tempFolderId === null ? (int)B24_SCAN_TEMP_FOLDER_ID : max(0, $tempFolderId);
     $content = "<?php\n"
         . "// Создано install.php. Не редактируйте вручную.\n"
         . "if (!defined('B24_SCAN_FOLDER_ID')) {\n"
         . "    define('B24_SCAN_FOLDER_ID', " . $folderId . ");\n"
+        . "}\n"
+        . "if (!defined('B24_SCAN_TEMP_FOLDER_ID')) {\n"
+        . "    define('B24_SCAN_TEMP_FOLDER_ID', " . $tempFolderId . ");\n"
         . "}\n";
     @file_put_contents(b24_scan_config_file(), $content, LOCK_EX);
 }
@@ -1605,7 +1655,7 @@ function b24_scan_ensure_folder(array &$ctx, bool $force = false): int
             if ((string)($item['NAME'] ?? '') === (string)B24_SCAN_FOLDER_NAME
                 && (int)($item['ID'] ?? 0) > 0) {
                 $foundId = (int)$item['ID'];
-                b24_scan_write_config($foundId);
+                b24_scan_write_config($foundId, (int)B24_SCAN_TEMP_FOLDER_ID);
                 return $foundId;
             }
         }
@@ -1631,7 +1681,79 @@ function b24_scan_ensure_folder(array &$ctx, bool $force = false): int
 
     $folderId = (int)($res['result']['ID'] ?? 0);
     if ($folderId > 0) {
-        b24_scan_write_config($folderId);
+        b24_scan_write_config($folderId, (int)B24_SCAN_TEMP_FOLDER_ID);
+    }
+    return $folderId;
+}
+
+/**
+ * Папка для промежуточных сканов (до финального согласования).
+ */
+function b24_scan_ensure_temp_folder(array &$ctx, bool $force = false, ?int $finalFolderId = null): int
+{
+    $finalFolderId = $finalFolderId ?? (int)B24_SCAN_FOLDER_ID;
+    $folderId = (int)B24_SCAN_TEMP_FOLDER_ID;
+    if (!$force && $folderId > 0 && b24_scan_folder_exists($ctx, $folderId)) {
+        return $folderId;
+    }
+
+    $res = b24_call($ctx, 'disk.storage.getlist', []);
+    if (isset($res['error'])) {
+        return 0;
+    }
+    $storageId = 0;
+    $fallbackId = 0;
+    foreach ((array)($res['result'] ?? []) as $storage) {
+        $id = (int)($storage['ID'] ?? 0);
+        if ($id <= 0) {
+            continue;
+        }
+        if ($fallbackId === 0) {
+            $fallbackId = $id;
+        }
+        if (strtolower((string)($storage['ENTITY_TYPE'] ?? '')) === 'common'
+            || strpos((string)($storage['NAME'] ?? ''), 'Общ') !== false) {
+            $storageId = $id;
+            break;
+        }
+    }
+    if ($storageId === 0) {
+        $storageId = $fallbackId;
+    }
+    if ($storageId <= 0) {
+        return 0;
+    }
+
+    $res = b24_call($ctx, 'disk.storage.getchildren', ['id' => $storageId]);
+    if (!isset($res['error'])) {
+        foreach ((array)($res['result'] ?? []) as $item) {
+            if ((string)($item['NAME'] ?? '') === (string)B24_SCAN_TEMP_FOLDER_NAME
+                && (int)($item['ID'] ?? 0) > 0) {
+                $foundId = (int)$item['ID'];
+                b24_scan_write_config((int)$finalFolderId, $foundId);
+                return $foundId;
+            }
+        }
+    }
+
+    $addTaskId = b24_disk_add_task_id($ctx);
+    $rights = $addTaskId > 0 ? [['ACCESS_CODE' => '*', 'TASK_ID' => $addTaskId]] : [];
+    $res = b24_call($ctx, 'disk.storage.addFolder', [
+        'id'     => $storageId,
+        'data'   => ['NAME' => (string)B24_SCAN_TEMP_FOLDER_NAME],
+        'rights' => $rights,
+    ]);
+    if (isset($res['error'])) {
+        b24_log('disk.storage.addFolder: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+        return 0;
+    }
+
+    $folderId = (int)($res['result']['ID'] ?? 0);
+    if ($folderId > 0) {
+        b24_scan_write_config((int)$finalFolderId, $folderId);
     }
     return $folderId;
 }
@@ -1677,9 +1799,165 @@ function b24_disk_storage_id(array &$ctx): int
  *
  * @return array{file:int,url:string,name:string,error?:string}
  */
-function b24_upload_scan(array &$ctx, string $tmpPath, string $fileName): array
+/**
+ * Приводит $_FILES['field'] к списку одиночных файлов.
+ */
+function b24_normalize_uploaded_files($files): array
 {
-    $folderId = (int)B24_SCAN_FOLDER_ID;
+    if (!is_array($files) || !isset($files['name'])) {
+        return [];
+    }
+
+    if (!is_array($files['name'])) {
+        return [(int)($files['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE ? [] : $files];
+    }
+
+    $result = [];
+    foreach ($files['name'] as $index => $name) {
+        $result[] = [
+            'name'     => $name,
+            'type'     => $files['type'][$index] ?? '',
+            'tmp_name' => $files['tmp_name'][$index] ?? '',
+            'error'    => $files['error'][$index] ?? UPLOAD_ERR_NO_FILE,
+            'size'     => $files['size'][$index] ?? 0,
+        ];
+    }
+    return $result;
+}
+
+function b24_normalize_document_types($raw): array
+{
+    $result = [];
+    foreach ((array)$raw as $key => $value) {
+        if (is_array($value)) {
+            $typeKey = (string)($value['key'] ?? '');
+            $label = (string)($value['label'] ?? '');
+        } else {
+            $typeKey = (string)$key;
+            $label = (string)$value;
+        }
+        $typeKey = strtolower(trim($typeKey));
+        $typeKey = preg_replace('~[^a-z0-9_]+~', '_', $typeKey);
+        $typeKey = trim((string)$typeKey, '_');
+        $label = trim($label);
+        if ($typeKey === '' || $label === '') {
+            continue;
+        }
+        $base = $typeKey;
+        $suffix = 2;
+        while (isset($result[$typeKey])) {
+            $typeKey = $base . '_' . $suffix;
+            $suffix++;
+        }
+        $result[$typeKey] = $label;
+    }
+
+    return $result ?: (array)B24_DOCUMENT_TYPES;
+}
+
+function b24_document_types(?array $settings = null): array
+{
+    if ($settings === null) {
+        $settings = b24_settings();
+    }
+    return b24_normalize_document_types($settings['document_types'] ?? B24_DOCUMENT_TYPES);
+}
+
+function b24_draft_extension(string $name): string
+{
+    return strtolower((string)pathinfo($name, PATHINFO_EXTENSION));
+}
+
+function b24_parse_extensions($value): array
+{
+    $items = is_array($value) ? $value : preg_split('~[,\s;]+~', (string)$value);
+    $result = [];
+    foreach ((array)$items as $item) {
+        $item = strtolower(ltrim(trim((string)$item), '.'));
+        if ($item !== '' && preg_match('~^[a-z0-9]{1,10}$~', $item)) {
+            $result[$item] = $item;
+        }
+    }
+    return array_values($result);
+}
+
+function b24_draft_allowed(string $name, ?array $extensions = null): bool
+{
+    if ($extensions === null) {
+        $extensions = (array)(b24_settings()['draft_extensions'] ?? B24_DRAFT_EXTENSIONS);
+    }
+    return in_array(b24_draft_extension($name), b24_parse_extensions($extensions), true);
+}
+
+/**
+ * Загружает черновики договора во временную папку и прикрепляет к задаче.
+ */
+function b24_upload_draft_files(array &$ctx, int $taskId, array $files, array &$contract): array
+{
+    $warnings = [];
+    $count = 0;
+    $settings = b24_settings();
+    $maxFiles = (int)($settings['draft_max_files'] ?? B24_DRAFT_MAX_FILES);
+    $maxMb = (int)($settings['draft_max_mb'] ?? B24_DRAFT_MAX_MB);
+    $allowed = b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS);
+
+    foreach ($files as $file) {
+        if (!is_array($file) || (int)($file['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+            continue;
+        }
+        if ($count >= $maxFiles) {
+            $warnings[] = 'Можно приложить не больше ' . $maxFiles . ' черновиков.';
+            break;
+        }
+        if (!b24_draft_allowed((string)($file['name'] ?? ''), $allowed)) {
+            $warnings[] = 'Формат файла «' . (string)($file['name'] ?? '') . '» не разрешён.';
+            continue;
+        }
+        if ((int)$file['error'] !== UPLOAD_ERR_OK) {
+            $warnings[] = 'Черновик «' . (string)($file['name'] ?? '') . '» не загружен.';
+            continue;
+        }
+        $size = (int)($file['size'] ?? 0);
+        if ($size <= 0) {
+            $warnings[] = 'Черновик «' . (string)($file['name'] ?? '') . '» пустой.';
+            continue;
+        }
+        if ($size > $maxMb * 1024 * 1024) {
+            $warnings[] = 'Черновик «' . (string)($file['name'] ?? '') . '» больше '
+                . $maxMb . ' МБ.';
+            continue;
+        }
+
+        $name = trim((string)($file['name'] ?? 'draft'));
+        $name = preg_replace('~[\\\\/]+~', '_', $name);
+        if ($name === '') {
+            $name = 'draft';
+        }
+
+        $upload = b24_upload_scan($ctx, (string)($file['tmp_name'] ?? ''), $name);
+        if (!empty($upload['error'])) {
+            $warnings[] = 'Черновик «' . $name . '»: ' . $upload['error'];
+            continue;
+        }
+
+        $attach = b24_attach_scan($ctx, $taskId, (int)$upload['file']);
+        if ($attach !== null) {
+            $warnings[] = 'Черновик «' . $name . '» загружен, но не прикрепился к задаче.';
+        }
+
+        $contract['draft_file_ids'][] = (int)$upload['file'];
+        $contract['draft_file_names'][] = $name;
+        $count++;
+    }
+
+    return $warnings;
+}
+
+function b24_upload_scan(array &$ctx, string $tmpPath, string $fileName): array
+{    $folderId = (int)B24_SCAN_TEMP_FOLDER_ID;
+    if ($folderId <= 0) {
+        $folderId = (int)B24_SCAN_FOLDER_ID;
+    }
     $storageId = $folderId > 0 ? 0 : b24_disk_storage_id($ctx);
     if ($folderId <= 0 && $storageId <= 0) {
         return ['file' => 0, 'url' => '', 'name' => '', 'error' => 'Нет доступа к Диску. Приложению нужен скоуп disk.'];
@@ -1726,6 +2004,105 @@ function b24_upload_scan(array &$ctx, string $tmpPath, string $fileName): array
         'url'  => (string)($res['result']['DOWNLOAD_URL'] ?? ''),
         'name' => $fileName,
     ];
+}
+
+/**
+ * Переносит файл в конечную папку (после полного согласования).
+ */
+function b24_move_scan(array &$ctx, int $fileId, int $folderId): bool
+{
+    if ($fileId <= 0 || $folderId <= 0) {
+        return false;
+    }
+
+    $res = b24_user_or_service_call($ctx, 'disk.file.move', [
+        'id'             => $fileId,
+        'targetFolderId' => $folderId,
+    ]);
+
+    if (isset($res['error'])) {
+        b24_log('disk.file.move: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+            'file'  => $fileId,
+            'folder'=> $folderId,
+        ]);
+        return false;
+    }
+
+    b24_log('registry: скан перенесён в конечную папку', [
+        'file'   => $fileId,
+        'folder' => $folderId,
+    ]);
+    return true;
+}
+
+function b24_final_file_name(string $name): string
+{
+    $name = trim($name);
+    if ($name === '') {
+        return 'dogovor_согласован';
+    }
+    $path = pathinfo($name);
+    $base = (string)($path['filename'] ?? 'dogovor');
+    $ext = (string)($path['extension'] ?? '');
+    if (strpos($base, '_согласован') !== false) {
+        return $name;
+    }
+    return $base . '_согласован' . ($ext !== '' ? '.' . $ext : '');
+}
+
+/**
+ * Копирует итоговый скан в конечную папку под именем «..._согласован».
+ */
+function b24_copy_final_contract(array &$ctx, int $sourceId, string $sourceName, int $folderId): int
+{
+    if ($sourceId <= 0 || $folderId <= 0) {
+        return 0;
+    }
+
+    $copy = b24_user_or_service_call($ctx, 'disk.file.copyTo', [
+        'id'             => $sourceId,
+        'targetFolderId' => $folderId,
+    ]);
+    if (isset($copy['error'])) {
+        b24_log('disk.file.copyTo: ошибка', [
+            'error' => (string)$copy['error'],
+            'desc'  => b24_clean($copy['error_description'] ?? ''),
+            'file'  => $sourceId,
+        ]);
+        return 0;
+    }
+
+    $result = $copy['result'] ?? null;
+    $newId = is_array($result)
+        ? (int)($result['ID'] ?? $result['id'] ?? 0)
+        : (int)$result;
+    if ($newId <= 0) {
+        b24_log('disk.file.copyTo: пустой ID', ['result' => $result]);
+        return 0;
+    }
+
+    $newName = b24_final_file_name($sourceName);
+    $rename = b24_user_or_service_call($ctx, 'disk.file.rename', [
+        'id'      => $newId,
+        'newName' => $newName,
+    ]);
+    if (isset($rename['error'])) {
+        b24_log('disk.file.rename: ошибка', [
+            'error' => (string)$rename['error'],
+            'desc'  => b24_clean($rename['error_description'] ?? ''),
+            'file'  => $newId,
+            'name'  => $newName,
+        ]);
+    }
+
+    b24_log('registry: итоговый договор добавлен', [
+        'source' => $sourceId,
+        'file'   => $newId,
+        'name'   => $newName,
+    ]);
+    return $newId;
 }
 
 /**
