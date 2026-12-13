@@ -2215,19 +2215,144 @@ function b24_renew_task(array &$ctx, int $taskId): void
     }
 }
 
-function b24_add_task_result(array &$ctx, int $taskId, string $text): bool
-{    if ($taskId <= 0 || $text === '') {
+function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId = 0): bool
+{
+    if ($taskId <= 0 || $text === '') {
         return false;
     }
 
-    // Результаты задачи — REST 3.0: /rest/api/...
+    // 1. Сообщение чата сразу с файлом (новая карточка задач).
+    if ($fileId > 0) {
+        $taskInfo = b24_user_or_service_call($ctx, 'tasks.task.get', [
+            'taskId' => $taskId,
+            'select' => ['CHAT_ID'],
+        ]);
+        $chatId = 0;
+        if (!isset($taskInfo['error'])) {
+            $chatId = (int)(
+                $taskInfo['result']['task']['chatId']
+                ?? $taskInfo['result']['task']['CHAT_ID']
+                ?? 0
+            );
+        }
+        if ($chatId > 0) {
+            $commit = b24_user_or_service_call($ctx, 'im.disk.file.commit', [
+                'DIALOG_ID' => 'chat' . $chatId,
+                'FILE_ID'   => $fileId,
+                'MESSAGE'   => $text,
+            ]);
+            if (!isset($commit['error'])) {
+                $messageId = (int)(
+                    $commit['result']['MESSAGE_ID']
+                    ?? $commit['result']['messageId']
+                    ?? $commit['result']['id']
+                    ?? 0
+                );
+                if ($messageId > 0) {
+                    $pin = b24_user_or_service_call($ctx, 'tasks.task.result.addfromchatmessage', [
+                        'fields' => ['messageId' => $messageId],
+                    ], true);
+                    if (!isset($pin['error'])) {
+                        b24_log('результат: сообщение с файлом закреплено', [
+                            'task' => $taskId, 'messageId' => $messageId,
+                        ]);
+                        return true;
+                    }
+                }
+            }
+            b24_log('im.disk.file.commit: не удалось прикрепить файл к чату', [
+                'error' => (string)($commit['error'] ?? ''),
+                'desc'  => b24_clean($commit['error_description'] ?? ''),
+                'task'  => $taskId,
+            ]);
+        }
+    }
+
+    // 2. Новый чат задачи: сообщение, затем закрепляем его как результат.
+    $message = b24_user_or_service_call($ctx, 'tasks.task.chat.message.send', [
+        'fields' => [
+            'taskId' => $taskId,
+            'text'   => $text,
+        ],
+    ], true);
+    if (!isset($message['error'])) {
+        $messageId = (int)(
+            $message['result']['item']['id']
+            ?? $message['result']['id']
+            ?? $message['result']['messageId']
+            ?? 0
+        );
+        if ($messageId > 0) {
+            $pin = b24_user_or_service_call($ctx, 'tasks.task.result.addfromchatmessage', [
+                'fields' => ['messageId' => $messageId],
+            ], true);
+            if (!isset($pin['error'])) {
+                b24_log('tasks.task.result.addfromchatmessage: результат закреплён', [
+                    'task'      => $taskId,
+                    'messageId' => $messageId,
+                ]);
+                return true;
+            }
+            b24_log('tasks.task.result.addfromchatmessage: ошибка', [
+                'error' => (string)$pin['error'],
+                'desc'  => b24_clean($pin['error_description'] ?? ''),
+                'task'  => $taskId,
+            ]);
+        }
+    } else {
+        b24_log('tasks.task.chat.message.send: ошибка', [
+            'error' => (string)$message['error'],
+            'desc'  => b24_clean($message['error_description'] ?? ''),
+            'task'  => $taskId,
+        ]);
+    }
+
+    // 2. Старая карточка: комментарий с файлом, затем закрепляем комментарий.
+    $commentFields = [
+        'POST_MESSAGE' => $text,
+        'AUTHOR_ID'    => (int)$ctx['user_id'],
+    ];
+    if ($fileId > 0) {
+        $commentFields['UF_FORUM_MESSAGE_DOC'] = [$fileId];
+    }
+    $comment = b24_user_or_service_call($ctx, 'task.commentitem.add', [
+        'TASKID' => $taskId,
+        'FIELDS' => $commentFields,
+    ]);
+    if (!isset($comment['error'])) {
+        $commentId = (int)($comment['result'] ?? 0);
+        if ($commentId > 0) {
+            $pinOld = b24_user_or_service_call($ctx, 'tasks.task.result.addFromComment', [
+                'commentId' => $commentId,
+            ]);
+            if (!isset($pinOld['error'])) {
+                b24_log('tasks.task.result.addFromComment: результат закреплён', [
+                    'task'      => $taskId,
+                    'commentId' => $commentId,
+                ]);
+                return true;
+            }
+            b24_log('tasks.task.result.addFromComment: ошибка', [
+                'error' => (string)$pinOld['error'],
+                'desc'  => b24_clean($pinOld['error_description'] ?? ''),
+                'task'  => $taskId,
+            ]);
+        }
+    } else {
+        b24_log('task.commentitem.add: ошибка', [
+            'error' => (string)$comment['error'],
+            'desc'  => b24_clean($comment['error_description'] ?? ''),
+            'task'  => $taskId,
+        ]);
+    }
+
+    // 3. Просто текстовый результат (REST 3.0).
     $res = b24_user_or_service_call($ctx, 'tasks.task.result.add', [
         'fields' => [
             'taskId' => $taskId,
             'text'   => $text,
         ],
     ], true);
-
     if (isset($res['error'])) {
         b24_log('tasks.task.result.add: ошибка', [
             'error' => (string)$res['error'],

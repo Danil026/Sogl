@@ -1417,15 +1417,20 @@ function b24_contract_approve(array &$ctx, string $contractId): array
     $resultAdded = b24_add_task_result(
         $ctx,
         (int)$contract['task_id'],
-        (string)B24_TASK_RESULT_TEXT
+        (string)B24_TASK_RESULT_TEXT,
+        (int)($contract['final_file_id'] ?? 0)
     );
-    if (!$resultAdded) {
-        // Если Битрикс24 не принял результат, снимаем требование результата,
-        // иначе задачу нельзя будет завершить.
-        b24_disable_result_required($ctx, (int)$contract['task_id']);
+    $resultWarning = null;
+    if ($resultAdded) {
+        b24_complete_task($ctx, (int)$contract['task_id']);
+    } else {
+        // Не закрываем задачу без результата: иначе она закроется пустой.
+        $resultWarning = 'Договор согласован, но результат задачи не добавился. '
+            . 'Задача оставлена открытой — проверьте лог и добавьте результат вручную.';
+        b24_log('result: не добавлен, задача оставлена открытой', [
+            'task' => (int)$contract['task_id'],
+        ]);
     }
-
-    b24_complete_task($ctx, (int)$contract['task_id']);
 
     $contract['status'] = 'approved';
     $contract['approved_at'] = date('c');
@@ -1442,7 +1447,11 @@ function b24_contract_approve(array &$ctx, string $contractId): array
 
     b24_log('contract: подтверждён полностью', ['id' => $contract['id'], 'by' => $viewerId]);
 
-    return ['contract' => $contract, 'finished' => true];
+    $response = ['contract' => $contract, 'finished' => true];
+    if ($resultWarning !== null) {
+        $response['warning'] = $resultWarning;
+    }
+    return $response;
 }
 
 function b24_contract_reject(array &$ctx, string $contractId, string $reason): array

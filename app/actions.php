@@ -147,7 +147,11 @@ function b24_action_approve_contract(): void
         b24_json(['error' => $result['error']], 422);
     }
 
-    b24_json(['success' => true, 'contract' => $result['contract']]);
+    b24_json([
+        'success'  => true,
+        'contract' => $result['contract'],
+        'warning'  => (string)($result['warning'] ?? ''),
+    ]);
 }
 
 function b24_action_reject_contract(): void

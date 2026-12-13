@@ -2133,7 +2133,11 @@ header('Cache-Control: no-store');
                     if (data.error) {
                         throw new Error(data.error);
                     }
-                    toast('Договор согласован');
+                    if (data.warning) {
+                        toast(data.warning, true);
+                    } else {
+                        toast('Договор согласован');
+                    }
                     refreshContracts();
                 })
                 .catch(function (error) {
