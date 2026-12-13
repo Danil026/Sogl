@@ -326,6 +326,33 @@ function b24_protocol_from_auth(array $auth, string $domain = ''): int
     return $protocol === 0 ? 0 : 1;
 }
 
+function b24_ctx_domain(array $ctx): string
+{
+    $domain = trim((string)($ctx['domain'] ?? ''));
+    if ($domain === '') {
+        $portal = b24_portal();
+        if (is_array($portal)) {
+            $domain = trim((string)($portal['domain'] ?? ''));
+        }
+    }
+    if ($domain === '') {
+        $domain = trim((string)B24_PORTAL_HOST);
+    }
+    if ($domain === '') {
+        $endpoint = (string)($ctx['endpoint'] ?? '');
+        $host = parse_url($endpoint, PHP_URL_HOST);
+        if (is_string($host) && $host !== '') {
+            $domain = $host;
+            $port = parse_url($endpoint, PHP_URL_PORT);
+            if ($port) {
+                $domain .= ':' . $port;
+            }
+        }
+    }
+
+    return b24_sanitize_domain($domain);
+}
+
 function b24_endpoint(string $domain, int $protocol = 1): string
 {    $scheme = (string)B24_PORTAL_SCHEME;
     if ($scheme !== 'http' && $scheme !== 'https') {
@@ -552,7 +579,16 @@ function b24_save_service_ctx(array $ctx): void
 function b24_service_ctx(): ?array
 {
     $ctx = b24_read_json(b24_service_auth_file());
-    if (!is_array($ctx) || empty($ctx['access_token']) || empty($ctx['endpoint'])) {
+    if (!is_array($ctx) || empty($ctx['access_token'])) {
+        return null;
+    }
+    if (empty($ctx['domain'])) {
+        $ctx['domain'] = b24_ctx_domain($ctx);
+    }
+    if (empty($ctx['endpoint']) && !empty($ctx['domain'])) {
+        $ctx['endpoint'] = b24_endpoint((string)$ctx['domain'], (int)($ctx['protocol'] ?? 1));
+    }
+    if (empty($ctx['endpoint'])) {
         return null;
     }
 
@@ -590,6 +626,14 @@ function b24_user_or_service_call(array &$ctx, string $method, array $params, bo
 {
     $result = b24_call($ctx, $method, $params, 0, $api3);
     if (!isset($result['error'])) {
+        return $result;
+    }
+    // REST 3.0 вызываем только от имени пользователя: сервисный контекст
+    // установщика может не иметь доступа к задаче и маскирует реальную ошибку.
+    if ($api3) {
+        return $result;
+    }
+    if ((string)$result['error'] === 'NO_TOKEN') {
         return $result;
     }
 
@@ -794,7 +838,7 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
     $token = (string)($ctx['access_token'] ?? '');
     $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
     if ($api3) {
-        $domain = trim((string)($ctx['domain'] ?? ''));
+        $domain = b24_ctx_domain($ctx);
         $apiUserId = (int)($ctx['user_id'] ?? 0);
         if ($domain === '' || $apiUserId <= 0 || $token === '') {
             return [
@@ -806,6 +850,12 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
         // Собираем от домена, без /rest/ из endpoint — иначе получается //api.
         $endpoint = $scheme . '://' . $domain . '/rest/api/'
             . $apiUserId . '/' . rawurlencode($token);
+    } elseif ($endpoint === '') {
+        $domain = b24_ctx_domain($ctx);
+        if ($domain !== '') {
+            $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
+            $endpoint = $scheme . '://' . $domain . '/rest';
+        }
     }
 
     if ($endpoint === '' || $token === '') {
@@ -2274,6 +2324,13 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
         return false;
     }
 
+    b24_log('result: контекст', [
+        'task'      => $taskId,
+        'domain'    => b24_ctx_domain($ctx),
+        'user_id'   => (int)($ctx['user_id'] ?? 0),
+        'has_token' => (string)($ctx['access_token'] ?? '') !== '',
+    ]);
+
     // 1. Одно сообщение в чат задачи — сразу с файлом.
     if ($fileId > 0) {
         $taskInfo = b24_user_or_service_call($ctx, 'tasks.task.get', [
@@ -2349,12 +2406,14 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
         ],
     ], true);
     if (isset($res['error'])) {
+        $resultDomain = b24_ctx_domain($ctx);
+        $resultScheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
         b24_log('tasks.task.result.add: ошибка', [
             'error' => (string)$res['error'],
             'desc'  => b24_clean($res['error_description'] ?? ''),
             'task'  => $taskId,
             'scope' => (string)($ctx['scope'] ?? ''),
-            'url'   => rtrim((string)($ctx['endpoint'] ?? ''), '/') . '/api/'
+            'url'   => $resultScheme . '://' . $resultDomain . '/rest/api/'
                 . (int)($ctx['user_id'] ?? 0) . '/***/tasks.task.result.add',
         ]);
         return false;

@@ -1173,7 +1173,7 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
         return ['error' => 'Битрикс24 не вернул ID задачи.'];
     }
 
-    $domain = (string)$ctx['domain'];
+    $domain = b24_ctx_domain($ctx);
     $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
     $taskPath = b24_task_path($initiatorId, $taskId);
 

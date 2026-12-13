@@ -1072,19 +1072,6 @@ header('Cache-Control: no-store');
             + sign + pad(Math.floor(abs / 60)) + ':' + pad(abs % 60);
     }
 
-    function isoDeadlineShift(dateValue) {
-        // Переносит дату с субботы/воскресенья на понедельник.
-        var parts = dateValue.split('-');
-        if (parts.length !== 3) {
-            return dateValue;
-        }
-        var date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-        while (date.getDay() === 0 || date.getDay() === 6) {
-            date.setDate(date.getDate() + 1);
-        }
-        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
-    }
-
     function openTask(path, link) {
         if (window.BX24 && typeof window.BX24.openPath === 'function' && path) {
             try {
@@ -2497,12 +2484,6 @@ header('Cache-Control: no-store');
         if (deadlineTime && !deadlineTime.value) {
             deadlineTime.value = '16:50';
         }
-
-        deadline.addEventListener('change', function () {
-            if (deadline.value) {
-                deadline.value = isoDeadlineShift(deadline.value);
-            }
-        });
     })();
 
     (function () {
