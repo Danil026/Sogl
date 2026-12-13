@@ -345,7 +345,8 @@ b24_page_head('Диагностика приложения');
     <ul style="margin:0 0 0 18px;padding:0">
         <li>Если «Привязка к Битрикс24» — «не привязано»: откройте приложение из левого меню Битрикс24 или нажмите «Переустановить».</li>
         <li>Если есть ошибки cURL/OpenSSL — включите расширения в панели хостинга.</li>
-        <li>Если в журнале <code>insufficient_scope</code> — добавьте права <code>task</code> и <code>user</code> и переустановите приложение.</li>
+        <li>Если в журнале <code>insufficient_scope</code> — добавьте права <code>tasks</code>,
+            <code>task</code>, <code>im</code>, <code>disk</code>, <code>user</code> и переустановите приложение.</li>
         <li>Файл <code>diagnose.php</code> после настройки можно удалить.</li>
     </ul>
 </div>

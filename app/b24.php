@@ -2162,9 +2162,39 @@ function b24_copy_final_contract(array &$ctx, int $sourceId, string $sourceName,
  *
  * @return string|null текст ошибки или null
  */
-function b24_attach_scan(array &$ctx, int $taskId, int $fileId): ?string
+/**
+ * Даёт сотрудникам чтение папки со сканами, чтобы прикреплённый файл
+ * открывался у проверяющих, а не только у инициатора.
+ */
+function b24_share_folder_with_users(array &$ctx, int $folderId, array $userIds): void
 {
-    $res = b24_user_or_service_call($ctx, 'tasks.task.files.attach', [
+    if ($folderId <= 0) {
+        return;
+    }
+    $userIds = array_values(array_unique(array_filter(array_map('intval', $userIds))));
+    foreach ($userIds as $userId) {
+        if ($userId <= 0) {
+            continue;
+        }
+        $res = b24_user_or_service_call($ctx, 'disk.folder.shareToUser', [
+            'id'       => $folderId,
+            'userId'   => $userId,
+            'taskName' => 'disk_access_read',
+        ]);
+        if (isset($res['error'])) {
+            // Часто это «доступ уже выдан» — не считаем критичной ошибкой.
+            b24_log('disk.folder.shareToUser: предупреждение', [
+                'folder' => $folderId,
+                'user'   => $userId,
+                'error'  => (string)$res['error'],
+                'desc'   => b24_clean($res['error_description'] ?? ''),
+            ]);
+        }
+    }
+}
+
+function b24_attach_scan(array &$ctx, int $taskId, int $fileId): ?string
+{    $res = b24_user_or_service_call($ctx, 'tasks.task.files.attach', [
         'taskId' => $taskId,
         'fileId' => $fileId,
     ]);
@@ -2334,9 +2364,21 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
             b24_log('task.commentitem.add: комментарий создан', [
                 'task' => $taskId, 'commentId' => $commentId,
             ]);
-            $pinOld = b24_user_or_service_call($ctx, 'tasks.task.result.addFromComment', [
+            b24_log('result pin: начало', ['task' => $taskId, 'commentId' => $commentId]);
+            $pinOld = b24_call($ctx, 'tasks.task.result.addFromComment', [
                 'commentId' => $commentId,
             ]);
+            b24_log('result pin: ответ пользователя', [
+                'task'  => $taskId,
+                'error' => isset($pinOld['error']) ? (string)$pinOld['error'] : '',
+                'desc'  => b24_clean($pinOld['error_description'] ?? ''),
+                'result'=> $pinOld['result'] ?? null,
+            ]);
+            if (isset($pinOld['error'])) {
+                $pinOld = b24_user_or_service_call($ctx, 'tasks.task.result.addFromComment', [
+                    'commentId' => $commentId,
+                ]);
+            }
             if (!isset($pinOld['error'])) {
                 b24_log('tasks.task.result.addFromComment: результат закреплён', [
                     'task'      => $taskId,
@@ -2370,6 +2412,7 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
             'error' => (string)$res['error'],
             'desc'  => b24_clean($res['error_description'] ?? ''),
             'task'  => $taskId,
+            'scope' => (string)($ctx['scope'] ?? ''),
         ]);
         return false;
     }

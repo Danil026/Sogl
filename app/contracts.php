@@ -1181,6 +1181,21 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
     $contract['task_path'] = $taskPath;
     $contract['task_link'] = $scheme . '://' . $domain . $taskPath;
 
+    $shareIds = array_merge(
+        [$initiatorId, $responsibleId],
+        $accomplices,
+        $auditors,
+        $approverIds,
+        b24_ids(b24_settings()['approve_as_admin'] ?? []),
+        b24_ids(b24_settings()['scan_uploaders'] ?? [])
+    );
+    if ((int)B24_SCAN_TEMP_FOLDER_ID > 0) {
+        b24_share_folder_with_users($ctx, (int)B24_SCAN_TEMP_FOLDER_ID, $shareIds);
+    }
+    if ((int)B24_SCAN_FOLDER_ID > 0) {
+        b24_share_folder_with_users($ctx, (int)B24_SCAN_FOLDER_ID, $shareIds);
+    }
+
     $draftWarnings = b24_upload_draft_files($ctx, (int)$taskId, $draftFiles, $contract);
     b24_registry_update($ctx, $contract);
 
@@ -1426,7 +1441,8 @@ function b24_contract_approve(array &$ctx, string $contractId): array
     } else {
         // Не закрываем задачу без результата: иначе она закроется пустой.
         $resultWarning = 'Договор согласован, но результат задачи не добавился. '
-            . 'Задача оставлена открытой — проверьте лог и добавьте результат вручную.';
+            . 'Задача оставлена открытой. Проверьте права приложения: нужны scopes tasks и im '
+            . '(для старой карточки — task). Подробности в диагностике.';
         b24_log('result: не добавлен, задача оставлена открытой', [
             'task' => (int)$contract['task_id'],
         ]);
