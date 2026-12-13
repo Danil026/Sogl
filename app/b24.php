@@ -2227,6 +2227,73 @@ function b24_copy_final_contract(array &$ctx, int $sourceId, string $sourceName,
 }
 
 /**
+ * Итоговое сообщение в задачу: текст + подписанный файл.
+ * Без результатов и без дублей: либо сообщение чата с файлом,
+ * либо один комментарий.
+ */
+function b24_post_final_message(array &$ctx, int $taskId, string $text, int $fileId): void
+{
+    if ($taskId <= 0) {
+        return;
+    }
+
+    $chatId = 0;
+    if ($fileId > 0) {
+        $taskInfo = b24_user_or_service_call($ctx, 'tasks.task.get', [
+            'taskId' => $taskId,
+            'select' => ['CHAT_ID'],
+        ]);
+        if (!isset($taskInfo['error'])) {
+            $chatId = (int)(
+                $taskInfo['result']['task']['chatId']
+                ?? $taskInfo['result']['task']['CHAT_ID']
+                ?? 0
+            );
+        }
+    }
+
+    if ($chatId > 0 && $fileId > 0) {
+        $commit = b24_user_or_service_call($ctx, 'im.disk.file.commit', [
+            'DIALOG_ID' => 'chat' . $chatId,
+            'FILE_ID'   => $fileId,
+            'MESSAGE'   => $text,
+        ]);
+        if (!isset($commit['error'])) {
+            b24_log('итоговое сообщение с файлом отправлено в чат', [
+                'task' => $taskId, 'file' => $fileId,
+            ]);
+            return;
+        }
+        b24_log('im.disk.file.commit: ошибка, пробуем комментарий', [
+            'task'  => $taskId,
+            'error' => (string)$commit['error'],
+            'desc'  => b24_clean($commit['error_description'] ?? ''),
+        ]);
+    }
+
+    $fields = [
+        'POST_MESSAGE' => $text,
+        'AUTHOR_ID'    => (int)($ctx['user_id'] ?? 0),
+    ];
+    if ($fileId > 0) {
+        $fields['UF_FORUM_MESSAGE_DOC'] = [$fileId];
+    }
+    $comment = b24_user_or_service_call($ctx, 'task.commentitem.add', [
+        'TASKID' => $taskId,
+        'FIELDS' => $fields,
+    ]);
+    if (isset($comment['error'])) {
+        b24_log('task.commentitem.add (итог): ошибка', [
+            'task'  => $taskId,
+            'error' => (string)$comment['error'],
+            'desc'  => b24_clean($comment['error_description'] ?? ''),
+        ]);
+    } else {
+        b24_log('итоговое сообщение добавлено комментарием', ['task' => $taskId]);
+    }
+}
+
+/**
  * Прикрепляет файл с Диска к задаче.
  *
  * @return string|null текст ошибки или null
@@ -2318,113 +2385,6 @@ function b24_renew_task(array &$ctx, int $taskId): void
     }
 }
 
-function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId = 0): bool
-{
-    if ($taskId <= 0 || $text === '') {
-        return false;
-    }
-
-    b24_log('result: контекст', [
-        'task'      => $taskId,
-        'domain'    => b24_ctx_domain($ctx),
-        'user_id'   => (int)($ctx['user_id'] ?? 0),
-        'has_token' => (string)($ctx['access_token'] ?? '') !== '',
-    ]);
-
-    // 1. Одно сообщение в чат задачи — сразу с файлом.
-    if ($fileId > 0) {
-        $taskInfo = b24_user_or_service_call($ctx, 'tasks.task.get', [
-            'taskId' => $taskId,
-            'select' => ['CHAT_ID'],
-        ]);
-        $chatId = 0;
-        if (!isset($taskInfo['error'])) {
-            $chatId = (int)(
-                $taskInfo['result']['task']['chatId']
-                ?? $taskInfo['result']['task']['CHAT_ID']
-                ?? 0
-            );
-        }
-        if ($chatId > 0) {
-            $commit = b24_user_or_service_call($ctx, 'im.disk.file.commit', [
-                'DIALOG_ID' => 'chat' . $chatId,
-                'FILE_ID'   => $fileId,
-                'MESSAGE'   => $text,
-            ]);
-            b24_log('im.disk.file.commit: ответ', [
-                'task'   => $taskId,
-                'chat'   => $chatId,
-                'file'   => $fileId,
-                'error'  => isset($commit['error']) ? (string)$commit['error'] : '',
-                'desc'   => b24_clean($commit['error_description'] ?? ''),
-                'result' => $commit['result'] ?? null,
-            ]);
-
-            $messageId = 0;
-            if (!isset($commit['error'])) {
-                $commitResult = $commit['result'] ?? null;
-                if (is_array($commitResult)) {
-                    $messageId = (int)(
-                        $commitResult['MESSAGE_ID']
-                        ?? $commitResult['messageId']
-                        ?? $commitResult['id']
-                        ?? $commitResult['ID']
-                        ?? 0
-                    );
-                } elseif (is_numeric($commitResult)) {
-                    $messageId = (int)$commitResult;
-                }
-                if ($messageId <= 0) {
-                    $messageId = (int)($commit['MESSAGE_ID'] ?? $commit['messageId'] ?? 0);
-                }
-            }
-            if ($messageId > 0) {
-                $pin = b24_user_or_service_call($ctx, 'tasks.task.result.addfromchatmessage', [
-                    'fields' => ['messageId' => $messageId],
-                ], true);
-                if (!isset($pin['error'])) {
-                    b24_log('результат: сообщение с файлом закреплено', [
-                        'task' => $taskId, 'messageId' => $messageId,
-                    ]);
-                    return true;
-                }
-                b24_log('tasks.task.result.addfromchatmessage: ошибка', [
-                    'error' => (string)$pin['error'],
-                    'desc'  => b24_clean($pin['error_description'] ?? ''),
-                    'task'  => $taskId,
-                ]);
-            }
-        }
-    }
-
-    // 2. Текстовый результат REST 3.0. Никаких дублирующих сообщений.
-    $res = b24_user_or_service_call($ctx, 'tasks.task.result.add', [
-        'fields' => [
-            'taskId'  => $taskId,
-            'text'    => $text,
-            'fileIds' => $fileId > 0 ? [$fileId] : [],
-        ],
-    ], true);
-    if (isset($res['error'])) {
-        $resultDomain = b24_ctx_domain($ctx);
-        $resultScheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
-        b24_log('tasks.task.result.add: ошибка', [
-            'error' => (string)$res['error'],
-            'desc'  => b24_clean($res['error_description'] ?? ''),
-            'task'  => $taskId,
-            'scope' => (string)($ctx['scope'] ?? ''),
-            'url'   => $resultScheme . '://' . $resultDomain . '/rest/api/'
-                . (int)($ctx['user_id'] ?? 0) . '/***/tasks.task.result.add',
-        ]);
-        return false;
-    }
-
-    b24_log('tasks.task.result.add: результат добавлен', [
-        'task' => $taskId,
-        'text' => $text,
-    ]);
-    return true;
-}
 
 /* ==================================================================
  * Контекст сотрудника по токену страницы

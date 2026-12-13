@@ -27,6 +27,27 @@ define('B24_APP', true);
 require_once __DIR__ . '/b24.php';
 require_once __DIR__ . '/registry_setup.php';
 
+register_shutdown_function(static function (): void {
+    $error = error_get_last();
+    if (!is_array($error)) {
+        return;
+    }
+    $fatalTypes = [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR];
+    if (in_array((int)($error['type'] ?? 0), $fatalTypes, true) && function_exists('b24_log')) {
+        b24_log('install: FATAL', [
+            'message' => (string)($error['message'] ?? ''),
+            'file'    => (string)($error['file'] ?? ''),
+            'line'    => (int)($error['line'] ?? 0),
+        ]);
+    }
+});
+
+b24_log('install: старт', [
+    'method'    => (string)($_SERVER['REQUEST_METHOD'] ?? ''),
+    'has_event' => isset($_POST['event']) ? (string)$_POST['event'] : '',
+    'has_auth'  => isset($_POST['auth']) || isset($_POST['AUTH_ID']) || isset($_GET['AUTH_ID']) ? 1 : 0,
+]);
+
 /* ==================================================================
  * Режим 1. Callback установки: event=ONAPPINSTALL
  * ================================================================== */
@@ -115,6 +136,7 @@ if ($event === 'ONAPPINSTALL') {
     b24_log('install: папка сканов', ['folder' => $scanFolderId, 'temp' => $tempScanFolderId]);
 
     // Ответ должен быть коротким и без HTML.
+    b24_log('install: завершено', ['mode' => 'callback', 'domain' => $domain]);
     header('Content-Type: text/plain; charset=utf-8');
     echo 'OK';
     exit;
@@ -154,6 +176,12 @@ if ($frame !== null) {
     $registry = b24_registry_ensure($registryCtx);
     $scanFolderId = b24_scan_ensure_folder($registryCtx);
     $tempScanFolderId = b24_scan_ensure_temp_folder($registryCtx, false, $scanFolderId);
+
+    b24_log('install: завершено', [
+        'mode' => 'frame', 'domain' => (string)$frame['domain'],
+        'registry' => !empty($registry['ok']) ? 1 : 0,
+        'scan' => $scanFolderId, 'temp' => $tempScanFolderId,
+    ]);
 
     b24_page_head('Установка приложения');
     ?>

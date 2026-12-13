@@ -94,7 +94,7 @@ if (!defined('B24_ADMIN_IDS')) {
         'B24_ADMIN_IDS',
         $b24AdminEnv !== false && trim($b24AdminEnv) !== ''
             ? array_values(array_filter(array_map('intval', explode(',', $b24AdminEnv))))
-            : [1]
+            : [22]
     );
 }
 
@@ -333,7 +333,7 @@ if (!defined('B24_TASK_TAG')) {
     define('B24_TASK_TAG', 'Согласование договора');
 }
 if (!defined('B24_TASK_RESULT_TEXT')) {
-    define('B24_TASK_RESULT_TEXT', 'Договор согласован. Во вложении подписанный документ.');
+    define('B24_TASK_RESULT_TEXT', 'Договор согласован, файл во вложении.');
 }
 if (!defined('B24_SCAN_FOLDER_ID')) {
     $b24ScanFolderEnv = getenv('B24_SCAN_FOLDER_ID');
@@ -363,7 +363,7 @@ if (!defined('B24_DRAFT_EXTENSIONS')) {
     ]);
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '6.2');
+    define('B24_APP_VERSION', '6.5');
 }
 
 /* ------------------------------------------------------------------

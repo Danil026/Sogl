@@ -1081,8 +1081,6 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
     if ((string)B24_TASK_TAG !== '') {
         $fields['TAGS'] = [(string)B24_TASK_TAG];
     }
-    // Задачу нельзя завершить без результата.
-    $fields['SE_PARAMETER'] = [['VALUE' => 'Y', 'CODE' => 3]];
     if ($deadlineIso !== '') {
         $fields['DEADLINE'] = $deadlineIso;
     }
@@ -1429,24 +1427,13 @@ function b24_contract_approve(array &$ctx, string $contractId): array
     // только итоговая копия с «_согласован», поэтому переносить оригинал
     // в конечную папку не нужно (иначе возможна коллизия имён).
 
-    $resultAdded = b24_add_task_result(
+    b24_post_final_message(
         $ctx,
         (int)$contract['task_id'],
         (string)B24_TASK_RESULT_TEXT,
         (int)($contract['final_file_id'] ?? 0)
     );
-    $resultWarning = null;
-    if ($resultAdded) {
-        b24_complete_task($ctx, (int)$contract['task_id']);
-    } else {
-        // Не закрываем задачу без результата: иначе она закроется пустой.
-        $resultWarning = 'Договор согласован, но результат задачи не добавился. '
-            . 'Задача оставлена открытой. Проверьте права приложения: нужны scopes tasks и im '
-            . '(для старой карточки — task). Подробности в диагностике.';
-        b24_log('result: не добавлен, задача оставлена открытой', [
-            'task' => (int)$contract['task_id'],
-        ]);
-    }
+    b24_complete_task($ctx, (int)$contract['task_id']);
 
     $contract['status'] = 'approved';
     $contract['approved_at'] = date('c');
@@ -1463,11 +1450,7 @@ function b24_contract_approve(array &$ctx, string $contractId): array
 
     b24_log('contract: подтверждён полностью', ['id' => $contract['id'], 'by' => $viewerId]);
 
-    $response = ['contract' => $contract, 'finished' => true];
-    if ($resultWarning !== null) {
-        $response['warning'] = $resultWarning;
-    }
-    return $response;
+    return ['contract' => $contract, 'finished' => true];
 }
 
 function b24_contract_reject(array &$ctx, string $contractId, string $reason): array
