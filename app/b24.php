@@ -784,7 +784,7 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
     }
 
     $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
-    if ($api3) {
+    if ($api3 && !preg_match('~/api$~', $endpoint)) {
         $endpoint .= '/api';
     }
     $token = (string)($ctx['access_token'] ?? '');
@@ -2255,7 +2255,7 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
         return false;
     }
 
-    // 1. Сообщение чата сразу с файлом (новая карточка задач).
+    // 1. Одно сообщение в чат задачи — сразу с файлом.
     if ($fileId > 0) {
         $taskInfo = b24_user_or_service_call($ctx, 'tasks.task.get', [
             'taskId' => $taskId,
@@ -2275,132 +2275,53 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
                 'FILE_ID'   => $fileId,
                 'MESSAGE'   => $text,
             ]);
+            b24_log('im.disk.file.commit: ответ', [
+                'task'   => $taskId,
+                'chat'   => $chatId,
+                'file'   => $fileId,
+                'error'  => isset($commit['error']) ? (string)$commit['error'] : '',
+                'desc'   => b24_clean($commit['error_description'] ?? ''),
+                'result' => $commit['result'] ?? null,
+            ]);
+
+            $messageId = 0;
             if (!isset($commit['error'])) {
-                $messageId = (int)(
-                    $commit['result']['MESSAGE_ID']
-                    ?? $commit['result']['messageId']
-                    ?? $commit['result']['id']
-                    ?? 0
-                );
-                if ($messageId > 0) {
-                    $pin = b24_user_or_service_call($ctx, 'tasks.task.result.addfromchatmessage', [
-                        'fields' => ['messageId' => $messageId],
-                    ], true);
-                    if (!isset($pin['error'])) {
-                        b24_log('результат: сообщение с файлом закреплено', [
-                            'task' => $taskId, 'messageId' => $messageId,
-                        ]);
-                        return true;
-                    }
+                $commitResult = $commit['result'] ?? null;
+                if (is_array($commitResult)) {
+                    $messageId = (int)(
+                        $commitResult['MESSAGE_ID']
+                        ?? $commitResult['messageId']
+                        ?? $commitResult['id']
+                        ?? $commitResult['ID']
+                        ?? 0
+                    );
+                } elseif (is_numeric($commitResult)) {
+                    $messageId = (int)$commitResult;
+                }
+                if ($messageId <= 0) {
+                    $messageId = (int)($commit['MESSAGE_ID'] ?? $commit['messageId'] ?? 0);
                 }
             }
-            b24_log('im.disk.file.commit: не удалось прикрепить файл к чату', [
-                'error' => (string)($commit['error'] ?? ''),
-                'desc'  => b24_clean($commit['error_description'] ?? ''),
-                'task'  => $taskId,
-            ]);
+            if ($messageId > 0) {
+                $pin = b24_user_or_service_call($ctx, 'tasks.task.result.addfromchatmessage', [
+                    'fields' => ['messageId' => $messageId],
+                ], true);
+                if (!isset($pin['error'])) {
+                    b24_log('результат: сообщение с файлом закреплено', [
+                        'task' => $taskId, 'messageId' => $messageId,
+                    ]);
+                    return true;
+                }
+                b24_log('tasks.task.result.addfromchatmessage: ошибка', [
+                    'error' => (string)$pin['error'],
+                    'desc'  => b24_clean($pin['error_description'] ?? ''),
+                    'task'  => $taskId,
+                ]);
+            }
         }
     }
 
-    // 2. Новый чат задачи: сообщение, затем закрепляем его как результат.
-    $message = b24_user_or_service_call($ctx, 'tasks.task.chat.message.send', [
-        'fields' => [
-            'taskId' => $taskId,
-            'text'   => $text,
-        ],
-    ], true);
-    if (!isset($message['error'])) {
-        $messageId = (int)(
-            $message['result']['item']['id']
-            ?? $message['result']['id']
-            ?? $message['result']['messageId']
-            ?? 0
-        );
-        if ($messageId > 0) {
-            $pin = b24_user_or_service_call($ctx, 'tasks.task.result.addfromchatmessage', [
-                'fields' => ['messageId' => $messageId],
-            ], true);
-            if (!isset($pin['error'])) {
-                b24_log('tasks.task.result.addfromchatmessage: результат закреплён', [
-                    'task'      => $taskId,
-                    'messageId' => $messageId,
-                ]);
-                return true;
-            }
-            b24_log('tasks.task.result.addfromchatmessage: ошибка', [
-                'error' => (string)$pin['error'],
-                'desc'  => b24_clean($pin['error_description'] ?? ''),
-                'task'  => $taskId,
-            ]);
-        }
-    } else {
-        b24_log('tasks.task.chat.message.send: ошибка', [
-            'error' => (string)$message['error'],
-            'desc'  => b24_clean($message['error_description'] ?? ''),
-            'task'  => $taskId,
-        ]);
-    }
-
-    // 2. Старая карточка: комментарий с файлом, затем закрепляем комментарий.
-    $commentFields = [
-        'POST_MESSAGE' => $text,
-        'AUTHOR_ID'    => (int)$ctx['user_id'],
-    ];
-    if ($fileId > 0) {
-        $commentFields['UF_FORUM_MESSAGE_DOC'] = [$fileId];
-    }
-    $comment = b24_user_or_service_call($ctx, 'task.commentitem.add', [
-        'TASKID' => $taskId,
-        'FIELDS' => $commentFields,
-    ]);
-    if (!isset($comment['error'])) {
-        $commentResult = $comment['result'] ?? null;
-        if (is_array($commentResult)) {
-            $commentId = (int)($commentResult['ID'] ?? $commentResult['id'] ?? $commentResult['commentId'] ?? 0);
-        } else {
-            $commentId = (int)$commentResult;
-        }
-        if ($commentId > 0) {
-            b24_log('task.commentitem.add: комментарий создан', [
-                'task' => $taskId, 'commentId' => $commentId,
-            ]);
-            b24_log('result pin: начало', ['task' => $taskId, 'commentId' => $commentId]);
-            $pinOld = b24_call($ctx, 'tasks.task.result.addFromComment', [
-                'commentId' => $commentId,
-            ]);
-            b24_log('result pin: ответ пользователя', [
-                'task'  => $taskId,
-                'error' => isset($pinOld['error']) ? (string)$pinOld['error'] : '',
-                'desc'  => b24_clean($pinOld['error_description'] ?? ''),
-                'result'=> $pinOld['result'] ?? null,
-            ]);
-            if (isset($pinOld['error'])) {
-                $pinOld = b24_user_or_service_call($ctx, 'tasks.task.result.addFromComment', [
-                    'commentId' => $commentId,
-                ]);
-            }
-            if (!isset($pinOld['error'])) {
-                b24_log('tasks.task.result.addFromComment: результат закреплён', [
-                    'task'      => $taskId,
-                    'commentId' => $commentId,
-                ]);
-                return true;
-            }
-            b24_log('tasks.task.result.addFromComment: ошибка', [
-                'error' => (string)$pinOld['error'],
-                'desc'  => b24_clean($pinOld['error_description'] ?? ''),
-                'task'  => $taskId,
-            ]);
-        }
-    } else {
-        b24_log('task.commentitem.add: ошибка', [
-            'error' => (string)$comment['error'],
-            'desc'  => b24_clean($comment['error_description'] ?? ''),
-            'task'  => $taskId,
-        ]);
-    }
-
-    // 3. Просто текстовый результат (REST 3.0).
+    // 2. Текстовый результат REST 3.0. Никаких дублирующих сообщений.
     $res = b24_user_or_service_call($ctx, 'tasks.task.result.add', [
         'fields' => [
             'taskId' => $taskId,
@@ -2413,7 +2334,25 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
             'desc'  => b24_clean($res['error_description'] ?? ''),
             'task'  => $taskId,
             'scope' => (string)($ctx['scope'] ?? ''),
+            'url'   => rtrim((string)($ctx['endpoint'] ?? ''), '/') . '/api/tasks.task.result.add',
         ]);
+
+        // На некоторых порталах REST 3.0-метод ещё не заведён, но старый
+        // маршрут может работать. Пробуем его только после METHODNOTFOUND.
+        if (strpos((string)$res['error'], 'METHODNOTFOUND') !== false) {
+            $legacy = b24_user_or_service_call($ctx, 'tasks.task.result.add', [
+                'fields' => [
+                    'taskId' => $taskId,
+                    'text'   => $text,
+                ],
+            ]);
+            if (!isset($legacy['error'])) {
+                b24_log('tasks.task.result.add: добавлен через старый маршрут', [
+                    'task' => $taskId,
+                ]);
+                return true;
+            }
+        }
         return false;
     }
 

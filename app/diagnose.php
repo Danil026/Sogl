@@ -203,11 +203,44 @@ foreach ($userFiles as $file) {
         'domain'  => (string)($data['domain'] ?? ''),
         'expires' => $expiresAt,
         'endpoint'=> (string)($data['endpoint'] ?? ''),
+        'scope'   => (string)($data['scope'] ?? ''),
     ];
 }
 usort($userRows, function (array $a, array $b): int {
     return $b['expires'] <=> $a['expires'];
 });
+
+$requiredScopes = ['task', 'tasks', 'disk', 'lists', 'user', 'im'];
+$scopeText = '';
+foreach ($userRows as $scopeRow) {
+    if ((string)($scopeRow['scope'] ?? '') !== '') {
+        $scopeText = (string)$scopeRow['scope'];
+        break;
+    }
+}
+if ($scopeText === '') {
+    b24_diag_add(
+        $checks,
+        'Права приложения',
+        false,
+        'Сохранённый scope пустой — откройте приложение из Битрикс24 заново, чтобы приложение сохранило выданные права.'
+    );
+} else {
+    $grantedScopes = array_values(array_filter(array_map(
+        static function (string $scope): string {
+            return strtolower(trim($scope));
+        },
+        preg_split('~[,\s]+~', $scopeText) ?: []
+    )));
+    $missingScopes = array_values(array_diff($requiredScopes, $grantedScopes));
+    b24_diag_add(
+        $checks,
+        'Права приложения',
+        !$missingScopes,
+        'Выданы: ' . implode(', ', $grantedScopes)
+        . ($missingScopes ? ' · не хватает: ' . implode(', ', $missingScopes) : ' · все обязательные права есть')
+    );
+}
 
 b24_diag_add(
     $checks,
@@ -318,11 +351,12 @@ b24_page_head('Диагностика приложения');
             работает у любого пользователя, а не только у установившего.
         </p>
         <table class="simple">
-            <tr><th>ID</th><th>Сотрудник</th><th>Действует до</th><th>Endpoint</th></tr>
+            <tr><th>ID</th><th>Сотрудник</th><th>Права</th><th>Действует до</th><th>Endpoint</th></tr>
             <?php foreach ($userRows as $row): ?>
                 <tr>
                     <td><?= (int)$row['id'] ?></td>
                     <td><?= b24_h($row['name'] !== '' ? $row['name'] : '—') ?></td>
+                    <td class="small"><?= b24_h($row['scope'] !== '' ? $row['scope'] : '— (переоткройте приложение)') ?></td>
                     <td><?= $row['expires'] > 0 ? b24_h(date('d.m.Y H:i', $row['expires'])) : '—' ?></td>
                     <td class="small"><?= b24_h($row['endpoint'] !== '' ? $row['endpoint'] : '—') ?></td>
                 </tr>
