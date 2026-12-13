@@ -811,6 +811,10 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
     }
 
     $json = $res['json'];
+    if (isset($json['error']) && is_array($json['error'])) {
+        $json['error_description'] = (string)($json['error']['message'] ?? '');
+        $json['error'] = (string)($json['error']['code'] ?? 'ERROR');
+    }
     if (!isset($json['error'])) {
         return $json;
     }
@@ -2320,8 +2324,16 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
         'FIELDS' => $commentFields,
     ]);
     if (!isset($comment['error'])) {
-        $commentId = (int)($comment['result'] ?? 0);
+        $commentResult = $comment['result'] ?? null;
+        if (is_array($commentResult)) {
+            $commentId = (int)($commentResult['ID'] ?? $commentResult['id'] ?? $commentResult['commentId'] ?? 0);
+        } else {
+            $commentId = (int)$commentResult;
+        }
         if ($commentId > 0) {
+            b24_log('task.commentitem.add: комментарий создан', [
+                'task' => $taskId, 'commentId' => $commentId,
+            ]);
             $pinOld = b24_user_or_service_call($ctx, 'tasks.task.result.addFromComment', [
                 'commentId' => $commentId,
             ]);

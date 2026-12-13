@@ -346,6 +346,7 @@ header('Cache-Control: no-store');
         .tab:hover{border-color:#b9c6ff}
         .tab.is-active{background:#2e5bff;border-color:#2e5bff;color:#fff}
         .tab .count{background:rgba(255,255,255,.25);border-radius:999px;padding:0 7px;font-size:.75rem}
+        .tab .count--rework{background:#ffd8bf;color:#8a3b00}
         .card{background:#fff;border-radius:12px;padding:20px 22px;box-shadow:0 2px 12px rgba(0,0,0,.06);
             margin-bottom:16px}
         .panel{display:none}
@@ -547,6 +548,11 @@ header('Cache-Control: no-store');
                 <span class="count" id="pendingBadge"><?= (int)$pendingApprovals ?></span>
             <?php else: ?>
                 <span class="count" id="pendingBadge" hidden>0</span>
+            <?php endif; ?>
+            <?php if ($reworkCount > 0): ?>
+                <span class="count count--rework" id="reworkTabBadge" title="На доработке"><?= (int)$reworkCount ?></span>
+            <?php else: ?>
+                <span class="count count--rework" id="reworkTabBadge" hidden>0</span>
             <?php endif; ?>
         </button>
         <?php if ($isAdmin): ?>
@@ -2067,6 +2073,11 @@ header('Cache-Control: no-store');
                 var reworkBadge = document.getElementById('reworkBadge');
                 if (reworkBadge) {
                     reworkBadge.textContent = data.rework || 0;
+                }
+                var reworkTabBadge = document.getElementById('reworkTabBadge');
+                if (reworkTabBadge) {
+                    reworkTabBadge.textContent = data.rework || 0;
+                    reworkTabBadge.hidden = !data.rework;
                 }
                 applyFilter();
             });
