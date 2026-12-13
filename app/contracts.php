@@ -1071,6 +1071,9 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
     if ($taskAuditors) {
         $fields['AUDITORS'] = $taskAuditors;
     }
+    if ((string)B24_TASK_TAG !== '') {
+        $fields['TAGS'] = [(string)B24_TASK_TAG];
+    }
     if ($deadlineIso !== '') {
         $fields['DEADLINE'] = $deadlineIso;
     }
@@ -1248,6 +1251,9 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
     $fileName = preg_replace('~[\\\\/]+~', '_', $fileName);
     if ($fileName === '') {
         $fileName = 'scan';
+    }
+    if (!b24_scan_allowed($fileName)) {
+        return ['error' => 'Формат скана не разрешён. Можно PDF, JPG или PNG.'];
     }
 
     $upload = b24_upload_scan($ctx, $tmpPath, $fileName);
@@ -1443,6 +1449,7 @@ function b24_contract_archive(array &$ctx, string $contractId): array
     }
 
     $previousStatus = (string)($contract['status'] ?? 'discussion');
+    $contract['archived_from_status'] = $previousStatus;
     $contract['status'] = 'archived';
     $contract['archived_at'] = date('c');
     $contract['archived_by'] = $viewerId;
@@ -1462,6 +1469,46 @@ function b24_contract_archive(array &$ctx, string $contractId): array
     b24_contract_save($contract);
 
     b24_log('contract: отправлен в архив', ['id' => $contract['id'], 'by' => $viewerId]);
+
+    return ['contract' => $contract];
+}
+
+function b24_contract_restore(array &$ctx, string $contractId): array
+{
+    $contract = b24_contract_get($contractId);
+    if ($contract === null) {
+        return ['error' => 'Договор не найден.'];
+    }
+
+    $viewerId = (int)$ctx['user_id'];
+    if (!b24_is_admin($viewerId)) {
+        return ['error' => 'Вернуть из архива может только администратор.'];
+    }
+    if ((string)($contract['status'] ?? '') !== 'archived') {
+        return ['error' => 'Договор не находится в архиве.'];
+    }
+
+    $restoreStatus = (string)($contract['archived_from_status'] ?? 'discussion');
+    if (!in_array($restoreStatus, ['discussion', 'on_review', 'rejected'], true)) {
+        $restoreStatus = 'discussion';
+    }
+
+    $contract['status'] = $restoreStatus;
+    $contract['archived_at'] = '';
+    $contract['archived_by'] = 0;
+    $contract['updated_at'] = date('c');
+    $contract['history'][] = [
+        'at'     => date('c'),
+        'by'     => $viewerId,
+        'action' => 'restored',
+        'note'   => $restoreStatus,
+    ];
+
+    b24_renew_task($ctx, (int)($contract['task_id'] ?? 0));
+    b24_registry_update($ctx, $contract);
+    b24_contract_save($contract);
+
+    b24_log('contract: возвращён из архива', ['id' => $contract['id'], 'by' => $viewerId]);
 
     return ['contract' => $contract];
 }
@@ -1515,7 +1562,7 @@ function b24_contract_can_confirm(array $contract, int $viewerId, bool $isAdmin)
 
 function b24_contract_can_archive(array $contract, int $viewerId, bool $isAdmin): bool
 {
-    if ((string)($contract['status'] ?? '') === 'archived') {
+    if (!in_array((string)($contract['status'] ?? ''), ['discussion', 'rejected', 'on_review'], true)) {
         return false;
     }
     return $isAdmin
@@ -1545,7 +1592,7 @@ function b24_contracts_visible_list(array $contracts, int $viewerId, bool $viewA
 function b24_contract_rows_html(array $contracts, int $viewerId, bool $isAdmin): string
 {
     if (!$contracts) {
-        return '<tr><td colspan="8" class="empty">Пока нет договоров</td></tr>';
+        return '<tr><td colspan="10" class="empty">Пока нет договоров</td></tr>';
     }
 
     $html = '';
@@ -1618,9 +1665,21 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
         $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="reject" data-id="' . b24_h($id) . '">Вернуть</button>';
     }
 
+    $extraActions = [];
     if (b24_contract_can_archive($contract, $viewerId, $isAdmin)) {
-        $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="archive" data-id="'
-            . b24_h($id) . '">В архив</button>';
+        $extraActions[] = '<button type="button" class="row-menu__item" data-action="archive" data-id="'
+            . b24_h($id) . '">Отправить в архив</button>';
+    }
+    if ($status === 'archived' && $isAdmin) {
+        $extraActions[] = '<button type="button" class="row-menu__item" data-action="restore" data-id="'
+            . b24_h($id) . '">Вернуть из архива</button>';
+    }
+    $extraHtml = '—';
+    if ($extraActions) {
+        $extraHtml = '<div class="row-menu">'
+            . '<button type="button" class="row-menu__toggle" title="Доп. действия">⋮</button>'
+            . '<div class="row-menu__list">' . implode('', $extraActions) . '</div>'
+            . '</div>';
     }
 
     if ($scanUrl !== '') {
@@ -1649,6 +1708,7 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
         . '<td>' . b24_h((string)($contract['responsible_name'] ?? ''))
         . (!empty($contract['accomplice_names']) ? '<div class="muted small">+' . b24_h(implode(', ', (array)$contract['accomplice_names'])) . '</div>' : '')
         . '</td>'
+        . '<td>' . b24_h($approverText !== '' ? $approverText : '—') . '</td>'
         . '<td>' . b24_h($auditors) . '</td>'
         . '<td class="nowrap">' . b24_h($createdText) . '</td>'
         . '<td><span class="status status--' . b24_h(b24_status_class($status)) . '"' . $statusTitle . '>'
@@ -1660,5 +1720,6 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
         . '</td>'
         . '<td>' . $taskCell . '</td>'
         . '<td>' . $actionsHtml . '</td>'
+        . '<td>' . $extraHtml . '</td>'
         . '</tr>';
 }

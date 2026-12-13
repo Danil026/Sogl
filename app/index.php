@@ -49,6 +49,9 @@ if ($requestMethod === 'POST' && $action !== '') {
         case 'archive_contract':
             b24_action_archive_contract();
             break;
+        case 'restore_contract':
+            b24_action_restore_contract();
+            break;
         case 'contracts':
             b24_action_contracts();
             break;
@@ -439,6 +442,17 @@ header('Cache-Control: no-store');
         .sort-ico{display:inline-block;margin-left:4px;font-size:.7rem;color:#9aa1ad}
         th.is-asc .sort-ico::after{content:'▲'}
         th.is-desc .sort-ico::after{content:'▼'}
+        .row-menu{position:relative;display:inline-block}
+        .row-menu__toggle{border:1px solid #dfe3ec;background:#fff;border-radius:6px;cursor:pointer;
+            padding:3px 9px;font-size:1rem;line-height:1;color:#4b5563}
+        .row-menu__toggle:hover{background:#f4f6fb}
+        .row-menu__list{display:none;position:absolute;right:0;top:calc(100% + 4px);z-index:20;
+            background:#fff;border:1px solid #dfe3ec;border-radius:8px;box-shadow:0 8px 24px rgba(20,30,60,.12);
+            min-width:190px;padding:4px}
+        .row-menu.is-open .row-menu__list{display:block}
+        .row-menu__item{display:block;width:100%;text-align:left;border:0;background:transparent;
+            padding:8px 10px;border-radius:6px;cursor:pointer;font-size:.84rem;color:#374151}
+        .row-menu__item:hover{background:#f4f6fb}
         .empty{text-align:center;color:#9aa1ad;padding:26px 0;font-style:italic}
         .status{display:inline-block;padding:3px 10px;border-radius:999px;font-size:.76rem;font-weight:600;
             white-space:nowrap}
@@ -669,11 +683,13 @@ header('Cache-Control: no-store');
                         <th class="sortable" data-sort="company">Компания<span class="sort-ico"></span></th>
                         <th class="sortable" data-sort="initiator">Инициатор<span class="sort-ico"></span></th>
                         <th class="sortable" data-sort="responsible">Исполнитель<span class="sort-ico"></span></th>
+                        <th class="sortable" data-sort="approvers">Проверяющие<span class="sort-ico"></span></th>
                         <th class="sortable" data-sort="auditors">Наблюдатели<span class="sort-ico"></span></th>
                         <th class="sortable is-desc" data-sort="created">Создан<span class="sort-ico"></span></th>
                         <th class="sortable" data-sort="status">Статус<span class="sort-ico"></span></th>
                         <th class="sortable" data-sort="task">Задача<span class="sort-ico"></span></th>
                         <th>Действия</th>
+                        <th>Доп. действия</th>
                     </tr>
                     </thead>
                     <tbody id="contractsBody"><?= $rowsHtml ?></tbody>
@@ -932,6 +948,8 @@ header('Cache-Control: no-store');
         draftExtensions: <?= json_encode(b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
         draftMaxFiles: <?= (int)$draftMaxFiles ?>,
         draftMaxMb: <?= (int)$draftMaxMb ?>,
+        scanMaxMb: <?= (int)B24_SCAN_MAX_MB ?>,
+        scanExtensions: <?= json_encode(b24_parse_extensions(B24_SCAN_EXTENSIONS), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
         draftDefaultExtensions: <?= json_encode($draftDefaultExtensionsText, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
         defaultDocumentTypes: <?= json_encode(b24_normalize_document_types(B24_DOCUMENT_TYPES), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>
     };
@@ -1769,7 +1787,7 @@ header('Cache-Control: no-store');
     }
 
     var sortState = {key: 'created', dir: -1};
-    var sortColumns = {company: 0, initiator: 1, responsible: 2, auditors: 3, created: 4, status: 5, task: 6};
+    var sortColumns = {company: 0, initiator: 1, responsible: 2, approvers: 3, auditors: 4, created: 5, status: 6, task: 7};
 
     function sortContractsBy(key, dir) {
         if (!contractsBody || sortColumns[key] === undefined) {
@@ -1901,6 +1919,28 @@ header('Cache-Control: no-store');
     /* ---------------- подтверждение / возврат ---------------- */
 
     document.addEventListener('click', function (event) {
+        var toggle = event.target.closest ? event.target.closest('.row-menu__toggle') : null;
+        if (toggle) {
+            event.preventDefault();
+            var menu = toggle.closest('.row-menu');
+            document.querySelectorAll('.row-menu.is-open').forEach(function (open) {
+                if (open !== menu) {
+                    open.classList.remove('is-open');
+                }
+            });
+            if (menu) {
+                menu.classList.toggle('is-open');
+            }
+            return;
+        }
+        if (!event.target.closest || !event.target.closest('.row-menu')) {
+            document.querySelectorAll('.row-menu.is-open').forEach(function (open) {
+                open.classList.remove('is-open');
+            });
+        }
+    });
+
+    document.addEventListener('click', function (event) {
         var button = event.target.closest ? event.target.closest('[data-action]') : null;
         if (!button) {
             return;
@@ -1973,6 +2013,23 @@ header('Cache-Control: no-store');
                     toast(error.message, true);
                 });
         }
+
+        if (action === 'restore') {
+            if (!window.confirm('Вернуть договор из архива?')) {
+                return;
+            }
+            postAction('restore_contract', {contract_id: id})
+                .then(function (data) {
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
+                    toast('Договор возвращён из архива');
+                    refreshContracts();
+                })
+                .catch(function (error) {
+                    toast(error.message, true);
+                });
+        }
     });
 
     function postAction(action, fields) {
@@ -2012,6 +2069,16 @@ header('Cache-Control: no-store');
         var fileInput = document.getElementById('scanFile');
         if (!fileInput.files || !fileInput.files.length) {
             showMsg('scanMsg', 'Выберите файл скана.', 'err');
+            return;
+        }
+        var scanFile = fileInput.files[0];
+        var scanExt = (scanFile.name.split('.').pop() || '').toLowerCase();
+        if (APP.scanExtensions.indexOf(scanExt) === -1) {
+            showMsg('scanMsg', 'Формат скана не разрешён. Можно PDF, JPG или PNG.', 'err');
+            return;
+        }
+        if (scanFile.size > APP.scanMaxMb * 1024 * 1024) {
+            showMsg('scanMsg', 'Файл больше ' + APP.scanMaxMb + ' МБ.', 'err');
             return;
         }
         if (!confirmId) {

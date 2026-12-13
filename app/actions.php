@@ -189,6 +189,25 @@ function b24_action_archive_contract(): void
     b24_json(['success' => true, 'contract' => $result['contract']]);
 }
 
+function b24_action_restore_contract(): void
+{
+    $token = (string)($_POST['page_token'] ?? '');
+    $contractId = (string)($_POST['contract_id'] ?? '');
+
+    $result = b24_user_mutate($token, function (array &$ctx) use ($contractId) {
+        return b24_contract_restore($ctx, $contractId);
+    });
+
+    if ($result === null) {
+        b24_json(['error' => 'Сессия приложения истекла. Переоткройте приложение.'], 401);
+    }
+    if (isset($result['error'])) {
+        b24_json(['error' => $result['error']], 422);
+    }
+
+    b24_json(['success' => true, 'contract' => $result['contract']]);
+}
+
 /* ==================================================================
  * Обновление таблицы договоров
  * ================================================================== */

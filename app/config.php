@@ -324,6 +324,12 @@ if (!defined('B24_REGISTRY_CRM_MODE')) {
 if (!defined('B24_SCAN_MAX_MB')) {
     define('B24_SCAN_MAX_MB', 10); // максимальный размер скана договора
 }
+if (!defined('B24_SCAN_EXTENSIONS')) {
+    define('B24_SCAN_EXTENSIONS', ['pdf', 'jpg', 'jpeg', 'png']);
+}
+if (!defined('B24_TASK_TAG')) {
+    define('B24_TASK_TAG', 'Согласование договора');
+}
 if (!defined('B24_SCAN_FOLDER_ID')) {
     $b24ScanFolderEnv = getenv('B24_SCAN_FOLDER_ID');
     define('B24_SCAN_FOLDER_ID', $b24ScanFolderEnv !== false ? (int)$b24ScanFolderEnv : 0);
@@ -352,7 +358,7 @@ if (!defined('B24_DRAFT_EXTENSIONS')) {
     ]);
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '4.2');
+    define('B24_APP_VERSION', '4.3');
 }
 
 /* ------------------------------------------------------------------

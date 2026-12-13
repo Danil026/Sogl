@@ -1889,6 +1889,11 @@ function b24_draft_allowed(string $name, ?array $extensions = null): bool
     return in_array(b24_draft_extension($name), b24_parse_extensions($extensions), true);
 }
 
+function b24_scan_allowed(string $name): bool
+{
+    return in_array(b24_draft_extension($name), b24_parse_extensions(B24_SCAN_EXTENSIONS), true);
+}
+
 /**
  * Загружает черновики договора во временную папку и прикрепляет к задаче.
  */
@@ -2147,6 +2152,20 @@ function b24_delete_task(array &$ctx, int $taskId): void
     $res = b24_call($ctx, 'tasks.task.delete', ['taskId' => $taskId]);
     if (isset($res['error'])) {
         b24_log('tasks.task.delete: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+    }
+}
+
+function b24_renew_task(array &$ctx, int $taskId): void
+{
+    if ($taskId <= 0) {
+        return;
+    }
+    $res = b24_user_or_service_call($ctx, 'tasks.task.renew', ['taskId' => $taskId]);
+    if (isset($res['error'])) {
+        b24_log('tasks.task.renew: ошибка', [
             'error' => (string)$res['error'],
             'desc'  => b24_clean($res['error_description'] ?? ''),
         ]);
