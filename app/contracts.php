@@ -495,8 +495,8 @@ function b24_registry_payload(array $contract): array
 
             case 'scan_final':
                 $value = ((string)($contract['status'] ?? '') === 'approved'
-                    && (int)($contract['scan_file_id'] ?? 0) > 0)
-                    ? 'n' . (int)$contract['scan_file_id']
+                    && (int)($contract['final_file_id'] ?? 0) > 0)
+                    ? 'n' . (int)$contract['final_file_id']
                     : '';
                 break;
 
@@ -1213,12 +1213,10 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
     }
 
     $viewerId = (int)$ctx['user_id'];
-    $isAdmin = b24_is_admin($viewerId);
 
-    if (!$isAdmin
-        && (int)$contract['initiator_id'] !== $viewerId
+    if ((int)$contract['initiator_id'] !== $viewerId
         && !b24_can_upload_scan($viewerId)) {
-        return ['error' => 'Приложить скан может инициатор, администратор или сотрудник из списка «Кто может прикладывать скан».'];
+        return ['error' => 'Приложить скан может инициатор или сотрудник из списка «Кто может прикладывать скан».'];
     }
     if (!in_array((string)$contract['status'], ['discussion', 'rejected'], true)) {
         return ['error' => 'Скан уже приложен или договор завершён.'];
@@ -1261,7 +1259,9 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
         return ['error' => $upload['error']];
     }
 
-    $warning = b24_attach_scan($ctx, (int)$contract['task_id'], (int)$upload['file']);
+    // К задаче скан не прикрепляем: он появится там только после
+    // полного согласования, уже с суффиксом «_согласован».
+    $warning = null;
 
     $contract['scan_file_id'] = (int)$upload['file'];
     $contract['scan_url'] = (string)$upload['url'];
@@ -1373,10 +1373,9 @@ function b24_contract_approve(array &$ctx, string $contractId): array
         }
     }
 
-    // Скан был во временной папке — переносим в конечную.
-    if ((int)B24_SCAN_FOLDER_ID > 0 && (int)($contract['scan_file_id'] ?? 0) > 0) {
-        b24_move_scan($ctx, (int)$contract['scan_file_id'], (int)B24_SCAN_FOLDER_ID);
-    }
+    // Исходный скан остаётся во временной папке: к задаче прикрепляется
+    // только итоговая копия с «_согласован», поэтому переносить оригинал
+    // в конечную папку не нужно (иначе возможна коллизия имён).
 
     b24_complete_task($ctx, (int)$contract['task_id']);
 
@@ -1555,8 +1554,7 @@ function b24_contract_can_confirm(array $contract, int $viewerId, bool $isAdmin)
     if (!in_array((string)$contract['status'], ['discussion', 'rejected'], true)) {
         return false;
     }
-    return $isAdmin
-        || (int)$contract['initiator_id'] === $viewerId
+    return (int)$contract['initiator_id'] === $viewerId
         || b24_can_upload_scan($viewerId);
 }
 
@@ -1695,8 +1693,11 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $actionsHtml = $actions ? '<div class="row-actions">' . implode('', $actions) . '</div>' : '—';
 
     $isMine = b24_contract_involved($contract, $viewerId) ? '1' : '0';
+    $isInitiated = (int)($contract['initiator_id'] ?? 0) === $viewerId ? '1' : '0';
+    $canApprove = b24_contract_can_approve($contract, $viewerId) ? '1' : '0';
 
     return '<tr data-id="' . b24_h($id) . '" data-status="' . b24_h($status) . '" data-mine="' . $isMine . '"'
+        . ' data-initiated="' . $isInitiated . '" data-can-approve="' . $canApprove . '"'
         . ' data-created="' . b24_h((string)($contract['created_at'] ?? '')) . '">'
         . '<td><strong>' . b24_h($company) . '</strong>'
         . (!empty($contract['document_type_label'])

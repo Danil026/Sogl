@@ -152,6 +152,8 @@ foreach ($contracts as $contract) {
     }
 }
 
+$defaultFilter = $viewAll ? 'active' : ($pendingApprovals > 0 ? 'mine-approval' : 'mine-active');
+
 $rowsHtml = b24_contract_rows_html($contracts, $me, $isAdmin);
 
 /* Предзаполнение наблюдателей из настроек. */
@@ -668,10 +670,11 @@ header('Cache-Control: no-store');
                         <button type="button" class="filter" data-filter="done">Согласовано</button>
                         <button type="button" class="filter" data-filter="archive">Архив</button>
                     <?php else: ?>
-                        <button type="button" class="filter" data-filter="mine-all">Мои все</button>
-                        <button type="button" class="filter is-active" data-filter="mine-active">Мои в работе</button>
-                        <button type="button" class="filter" data-filter="mine-done">Мои согласованы</button>
-                        <button type="button" class="filter" data-filter="mine-archive">Мои архив</button>
+                        <button type="button" class="filter<?= $defaultFilter === 'mine-all' ? ' is-active' : '' ?>" data-filter="mine-all">Мои все</button>
+                        <button type="button" class="filter<?= $defaultFilter === 'mine-active' ? ' is-active' : '' ?>" data-filter="mine-active">Мои в работе</button>
+                        <button type="button" class="filter<?= $defaultFilter === 'mine-approval' ? ' is-active' : '' ?>" data-filter="mine-approval">На согласовании</button>
+                        <button type="button" class="filter<?= $defaultFilter === 'mine-done' ? ' is-active' : '' ?>" data-filter="mine-done">Мои согласованы</button>
+                        <button type="button" class="filter<?= $defaultFilter === 'mine-archive' ? ' is-active' : '' ?>" data-filter="mine-archive">Мои архив</button>
                     <?php endif; ?>
                 </div>
             </div>
@@ -1751,7 +1754,7 @@ header('Cache-Control: no-store');
     /* ---------------- таблица договоров ---------------- */
 
     var contractsBody = document.getElementById('contractsBody');
-    var currentFilter = <?= $viewAll ? "'active'" : "'mine-active'" ?>;
+    var currentFilter = <?= json_encode($defaultFilter) ?>;
 
     function setFilter(name) {
         currentFilter = name;
@@ -1855,20 +1858,30 @@ header('Cache-Control: no-store');
         rows.forEach(function (row) {
             var status = row.getAttribute('data-status');
             var mine = row.getAttribute('data-mine') === '1';
+            var initiated = row.getAttribute('data-initiated') === '1';
+            var canApprove = row.getAttribute('data-can-approve') === '1';
             var show = true;
 
             if (baseFilter === 'active') {
                 show = status !== 'approved' && status !== 'archived';
             } else if (baseFilter === 'review') {
                 show = status === 'on_review';
+            } else if (baseFilter === 'approval') {
+                show = status === 'on_review' && canApprove;
             } else if (baseFilter === 'done') {
                 show = status === 'approved';
             } else if (baseFilter === 'archive') {
                 show = status === 'archived';
             }
 
-            if (mineOnly && !mine) {
-                show = false;
+            if (mineOnly) {
+                if (baseFilter === 'approval') {
+                    show = show && canApprove;
+                } else if (baseFilter === 'done') {
+                    show = show && initiated;
+                } else if (!mine) {
+                    show = false;
+                }
             }
 
             row.style.display = show ? '' : 'none';

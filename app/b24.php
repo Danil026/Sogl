@@ -1181,9 +1181,6 @@ function b24_can_upload_scan(int $userId, ?array $settings = null): bool
     if ($userId <= 0) {
         return false;
     }
-    if (b24_is_admin($userId)) {
-        return true;
-    }
     static $cached = null;
     if ($settings === null) {
         if ($cached === null) {
@@ -2020,13 +2017,13 @@ function b24_move_scan(array &$ctx, int $fileId, int $folderId): bool
         return false;
     }
 
-    $res = b24_user_or_service_call($ctx, 'disk.file.move', [
+    $res = b24_user_or_service_call($ctx, 'disk.file.moveTo', [
         'id'             => $fileId,
         'targetFolderId' => $folderId,
     ]);
 
     if (isset($res['error'])) {
-        b24_log('disk.file.move: ошибка', [
+        b24_log('disk.file.moveTo: ошибка', [
             'error' => (string)$res['error'],
             'desc'  => b24_clean($res['error_description'] ?? ''),
             'file'  => $fileId,
@@ -2057,8 +2054,24 @@ function b24_final_file_name(string $name): string
     return $base . '_согласован' . ($ext !== '' ? '.' . $ext : '');
 }
 
+function b24_final_file_name_variant(string $name, int $attempt): string
+{
+    $base = b24_final_file_name($name);
+    if ($attempt <= 1) {
+        return $base;
+    }
+    $path = pathinfo($base);
+    $fileName = (string)($path['filename'] ?? 'dogovor');
+    $ext = (string)($path['extension'] ?? '');
+    return $fileName . '_' . $attempt . ($ext !== '' ? '.' . $ext : '');
+}
+
 /**
  * Копирует итоговый скан в конечную папку под именем «..._согласован».
+ *
+ * Перед копированием переименовываем исходный файл: copyTo копирует имя,
+ * а в конечной папке уже может быть файл с таким именем. При коллизии
+ * пробуем «..._согласован_2», «..._согласован_3» и т.д.
  */
 function b24_copy_final_contract(array &$ctx, int $sourceId, string $sourceName, int $folderId): int
 {
@@ -2066,48 +2079,75 @@ function b24_copy_final_contract(array &$ctx, int $sourceId, string $sourceName,
         return 0;
     }
 
-    $copy = b24_user_or_service_call($ctx, 'disk.file.copyTo', [
-        'id'             => $sourceId,
-        'targetFolderId' => $folderId,
-    ]);
-    if (isset($copy['error'])) {
-        b24_log('disk.file.copyTo: ошибка', [
-            'error' => (string)$copy['error'],
-            'desc'  => b24_clean($copy['error_description'] ?? ''),
-            'file'  => $sourceId,
+    for ($attempt = 1; $attempt <= 20; $attempt++) {
+        $newName = b24_final_file_name_variant($sourceName, $attempt);
+
+        $renameSource = b24_user_or_service_call($ctx, 'disk.file.rename', [
+            'id'      => $sourceId,
+            'newName' => $newName,
         ]);
-        return 0;
-    }
+        $sourceRenamed = !isset($renameSource['error']);
+        if (isset($renameSource['error'])) {
+            b24_log('disk.file.rename (источник): ошибка', [
+                'error' => (string)$renameSource['error'],
+                'desc'  => b24_clean($renameSource['error_description'] ?? ''),
+                'file'  => $sourceId,
+                'name'  => $newName,
+            ]);
+        }
 
-    $result = $copy['result'] ?? null;
-    $newId = is_array($result)
-        ? (int)($result['ID'] ?? $result['id'] ?? 0)
-        : (int)$result;
-    if ($newId <= 0) {
-        b24_log('disk.file.copyTo: пустой ID', ['result' => $result]);
-        return 0;
-    }
-
-    $newName = b24_final_file_name($sourceName);
-    $rename = b24_user_or_service_call($ctx, 'disk.file.rename', [
-        'id'      => $newId,
-        'newName' => $newName,
-    ]);
-    if (isset($rename['error'])) {
-        b24_log('disk.file.rename: ошибка', [
-            'error' => (string)$rename['error'],
-            'desc'  => b24_clean($rename['error_description'] ?? ''),
-            'file'  => $newId,
-            'name'  => $newName,
+        $copy = b24_user_or_service_call($ctx, 'disk.file.copyTo', [
+            'id'             => $sourceId,
+            'targetFolderId' => $folderId,
         ]);
+        if (isset($copy['error'])) {
+            $errorCode = (string)$copy['error'];
+            b24_log('disk.file.copyTo: ошибка', [
+                'error' => $errorCode,
+                'desc'  => b24_clean($copy['error_description'] ?? ''),
+                'file'  => $sourceId,
+                'name'  => $newName,
+            ]);
+            if ($errorCode === 'DISK_OBJ_22000' && $attempt < 20) {
+                continue;
+            }
+            return 0;
+        }
+
+        $result = $copy['result'] ?? null;
+        $newId = is_array($result)
+            ? (int)($result['ID'] ?? $result['id'] ?? 0)
+            : (int)$result;
+        if ($newId <= 0) {
+            b24_log('disk.file.copyTo: пустой ID', ['result' => $result]);
+            return 0;
+        }
+
+        // Если исходный файл переименовать не удалось, пробуем переименовать копию.
+        if (!$sourceRenamed) {
+            $renameCopy = b24_user_or_service_call($ctx, 'disk.file.rename', [
+                'id'      => $newId,
+                'newName' => $newName,
+            ]);
+            if (isset($renameCopy['error'])) {
+                b24_log('disk.file.rename: ошибка', [
+                    'error' => (string)$renameCopy['error'],
+                    'desc'  => b24_clean($renameCopy['error_description'] ?? ''),
+                    'file'  => $newId,
+                    'name'  => $newName,
+                ]);
+            }
+        }
+
+        b24_log('registry: итоговый договор добавлен', [
+            'source' => $sourceId,
+            'file'   => $newId,
+            'name'   => $newName,
+        ]);
+        return $newId;
     }
 
-    b24_log('registry: итоговый договор добавлен', [
-        'source' => $sourceId,
-        'file'   => $newId,
-        'name'   => $newName,
-    ]);
-    return $newId;
+    return 0;
 }
 
 /**
