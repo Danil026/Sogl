@@ -578,9 +578,9 @@ function b24_service_call(array &$ctx, string $method, array $params): array
  * Сначала пробуем от имени сотрудника (у него есть право «Добавление»
  * в общей папке), при отказе — сервисным токеном установщика.
  */
-function b24_user_or_service_call(array &$ctx, string $method, array $params): array
+function b24_user_or_service_call(array &$ctx, string $method, array $params, bool $api3 = false): array
 {
-    $result = b24_call($ctx, $method, $params);
+    $result = b24_call($ctx, $method, $params, 0, $api3);
     if (!isset($result['error'])) {
         return $result;
     }
@@ -590,7 +590,7 @@ function b24_user_or_service_call(array &$ctx, string $method, array $params): a
         return $result;
     }
 
-    $fallback = b24_call($service, $method, $params);
+    $fallback = b24_call($service, $method, $params, 0, $api3);
     b24_save_service_ctx($service);
     return $fallback;
 }
@@ -774,7 +774,7 @@ function b24_try_local_portal(array &$ctx, array $transport): bool
     return true;
 }
 
-function b24_call(array &$ctx, string $method, array $params = [], int $attempt = 0): array
+function b24_call(array &$ctx, string $method, array $params = [], int $attempt = 0, bool $api3 = false): array
 {
     if ((string)B24_PORTAL_HOST !== '') {
         $ctx['endpoint'] = b24_endpoint(
@@ -784,6 +784,9 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
     }
 
     $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
+    if ($api3) {
+        $endpoint .= '/api';
+    }
     $token = (string)($ctx['access_token'] ?? '');
 
     if ($endpoint === '' || $token === '') {
@@ -799,7 +802,7 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
     $res = b24_http($endpoint . '/' . $method, $payload);
     if (!is_array($res['json'])) {
         if ($attempt === 0 && b24_try_local_portal($ctx, $res)) {
-            return b24_call($ctx, $method, $params, 1);
+            return b24_call($ctx, $method, $params, 1, $api3);
         }
         return [
             'error'             => 'TRANSPORT',
@@ -817,7 +820,7 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
 
     if ($attempt === 0 && in_array($code, ['expired_token', 'invalid_token'], true)) {
         if (b24_refresh($ctx)) {
-            return b24_call($ctx, $method, $params, 1);
+            return b24_call($ctx, $method, $params, 1, $api3);
         }
     }
 
@@ -2210,7 +2213,58 @@ function b24_renew_task(array &$ctx, int $taskId): void
             'desc'  => b24_clean($res['error_description'] ?? ''),
         ]);
     }
-}/* ==================================================================
+}
+
+function b24_add_task_result(array &$ctx, int $taskId, string $text): bool
+{    if ($taskId <= 0 || $text === '') {
+        return false;
+    }
+
+    // Результаты задачи — REST 3.0: /rest/api/...
+    $res = b24_user_or_service_call($ctx, 'tasks.task.result.add', [
+        'fields' => [
+            'taskId' => $taskId,
+            'text'   => $text,
+        ],
+    ], true);
+
+    if (isset($res['error'])) {
+        b24_log('tasks.task.result.add: ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+            'task'  => $taskId,
+        ]);
+        return false;
+    }
+
+    b24_log('tasks.task.result.add: результат добавлен', [
+        'task' => $taskId,
+        'text' => $text,
+    ]);
+    return true;
+}
+
+function b24_disable_result_required(array &$ctx, int $taskId): void
+{
+    if ($taskId <= 0) {
+        return;
+    }
+    $res = b24_user_or_service_call($ctx, 'tasks.task.update', [
+        'taskId' => $taskId,
+        'fields' => [
+            'SE_PARAMETER' => [['VALUE' => 'N', 'CODE' => 3]],
+        ],
+    ]);
+    if (isset($res['error'])) {
+        b24_log('tasks.task.update (результат): ошибка', [
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+            'task'  => $taskId,
+        ]);
+    }
+}
+
+/* ==================================================================
  * Контекст сотрудника по токену страницы
  * ================================================================== */
 

@@ -500,6 +500,13 @@ function b24_registry_payload(array $contract): array
                     : '';
                 break;
 
+            case 'contract_file':
+                $value = ((string)($contract['status'] ?? '') === 'approved'
+                    && (int)($contract['final_file_id'] ?? 0) > 0)
+                    ? 'n' . (int)$contract['final_file_id']
+                    : '';
+                break;
+
             case 'draft_files':
                 $ids = array_merge(
                     (array)($contract['draft_file_ids'] ?? []),
@@ -1074,6 +1081,8 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
     if ((string)B24_TASK_TAG !== '') {
         $fields['TAGS'] = [(string)B24_TASK_TAG];
     }
+    // Задачу нельзя завершить без результата.
+    $fields['SE_PARAMETER'] = [['VALUE' => 'Y', 'CODE' => 3]];
     if ($deadlineIso !== '') {
         $fields['DEADLINE'] = $deadlineIso;
     }
@@ -1222,7 +1231,35 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
         return ['error' => 'Скан уже приложен или договор завершён.'];
     }
 
-    if (!is_array($file) || !isset($file['error']) || (int)$file['error'] === UPLOAD_ERR_NO_FILE) {
+    $fileError = is_array($file) && isset($file['error'])
+        ? (int)$file['error']
+        : UPLOAD_ERR_NO_FILE;
+    $reuseScan = $fileError === UPLOAD_ERR_NO_FILE
+        && (string)$contract['status'] === 'rejected'
+        && (int)($contract['scan_file_id'] ?? 0) > 0;
+
+    if ($reuseScan) {
+        $contract['status'] = 'on_review';
+        $contract['updated_at'] = date('c');
+        $contract['reject_reason'] = '';
+        $contract['approvals'] = [];
+        $stages = b24_contract_stages($contract);
+        $contract['approval_stage'] = $stages ? (int)$stages[0] : 1;
+        $contract['history'][] = [
+            'at'     => date('c'),
+            'by'     => $viewerId,
+            'action' => 'resubmitted',
+            'note'   => 'Скан оставлен без замены',
+        ];
+
+        b24_registry_update($ctx, $contract);
+        b24_contract_save($contract);
+        b24_log('contract: отправлен повторно без замены скана', ['id' => $contract['id']]);
+
+        return ['contract' => $contract, 'warning' => null];
+    }
+
+    if ($fileError === UPLOAD_ERR_NO_FILE) {
         return ['error' => 'Выберите файл скана.'];
     }
     if ((int)$file['error'] !== UPLOAD_ERR_OK) {
@@ -1376,6 +1413,17 @@ function b24_contract_approve(array &$ctx, string $contractId): array
     // Исходный скан остаётся во временной папке: к задаче прикрепляется
     // только итоговая копия с «_согласован», поэтому переносить оригинал
     // в конечную папку не нужно (иначе возможна коллизия имён).
+
+    $resultAdded = b24_add_task_result(
+        $ctx,
+        (int)$contract['task_id'],
+        (string)B24_TASK_RESULT_TEXT
+    );
+    if (!$resultAdded) {
+        // Если Битрикс24 не принял результат, снимаем требование результата,
+        // иначе задачу нельзя будет завершить.
+        b24_disable_result_required($ctx, (int)$contract['task_id']);
+    }
 
     b24_complete_task($ctx, (int)$contract['task_id']);
 
@@ -1645,17 +1693,17 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $actions = [];
 
     if (b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
-        $replaceScan = $status === 'rejected';
-        if ($replaceScan) {
-            $confirmLabel = 'Изменить скан';
+        $resubmit = $status === 'rejected';
+        if ($resubmit) {
+            $confirmLabel = 'Отправить на согласование повторно';
         } else {
             $confirmLabel = (int)($contract['initiator_id'] ?? 0) === $viewerId
                 ? 'Подтвердить согласование'
                 : 'Приложить скан';
         }
-        $actions[] = '<button type="button" class="btn-small btn-confirm" data-action="confirm"'
-            . ($replaceScan ? ' data-replace="1"' : '')
-            . ' data-id="' . b24_h($id) . '">' . $confirmLabel . '</button>';
+        $actions[] = '<button type="button" class="btn-small btn-confirm" data-action="'
+            . ($resubmit ? 'resubmit' : 'confirm') . '" data-id="' . b24_h($id) . '">'
+            . $confirmLabel . '</button>';
     }
 
     if (b24_contract_can_approve($contract, $viewerId)) {

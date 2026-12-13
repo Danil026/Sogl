@@ -291,6 +291,7 @@ if (!defined('B24_REGISTRY_FIELDS')) {
         'scan'         => '', // например PROPERTY_110
         'scan_final'   => '', // например PROPERTY_113
         'draft_files'  => '', // например PROPERTY_114
+        'contract_file'=> '', // например PROPERTY_115 — подписанный договор файлом
     ]);
 }
 if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
@@ -309,6 +310,7 @@ if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
         'scan'         => 'url',
         'scan_final'   => 'disk',
         'draft_files'  => 'disk_files',
+        'contract_file'=> 'disk',
     ]);
 }
 /* Формат значения «Компания CRM»: prefix (CO_123) или id (123).
@@ -329,6 +331,9 @@ if (!defined('B24_SCAN_EXTENSIONS')) {
 }
 if (!defined('B24_TASK_TAG')) {
     define('B24_TASK_TAG', 'Согласование договора');
+}
+if (!defined('B24_TASK_RESULT_TEXT')) {
+    define('B24_TASK_RESULT_TEXT', 'Договор согласован. Во вложении подписанный документ.');
 }
 if (!defined('B24_SCAN_FOLDER_ID')) {
     $b24ScanFolderEnv = getenv('B24_SCAN_FOLDER_ID');
@@ -358,7 +363,7 @@ if (!defined('B24_DRAFT_EXTENSIONS')) {
     ]);
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '4.6');
+    define('B24_APP_VERSION', '4.8');
 }
 
 /* ------------------------------------------------------------------

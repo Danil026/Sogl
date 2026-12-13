@@ -146,9 +146,13 @@ b24_contracts_sync_registry($ctx);
 $contracts = b24_contracts_visible_list(b24_contracts_all(), $me, $viewAll);
 
 $pendingApprovals = 0;
+$reworkCount = 0;
 foreach ($contracts as $contract) {
     if (b24_contract_can_approve($contract, $me)) {
         $pendingApprovals++;
+    }
+    if ((string)($contract['status'] ?? '') === 'rejected') {
+        $reworkCount++;
     }
 }
 
@@ -436,6 +440,19 @@ header('Cache-Control: no-store');
         .filter{background:#fff;border:1px solid #dfe3ec;border-radius:999px;padding:6px 13px;
             font-size:.82rem;cursor:pointer;color:#4b5563}
         .filter.is-active{background:#eef1ff;border-color:#b9c6ff;color:#2e3f9e;font-weight:600}
+        .filter-badge{display:inline-block;min-width:18px;padding:0 5px;margin-left:4px;border-radius:999px;
+            background:#eef1ff;color:#2e3f9e;font-size:.72rem;font-weight:600;line-height:18px}
+        .list-controls{display:flex;align-items:center;justify-content:space-between;gap:12px;
+            flex-wrap:wrap;margin:8px 0 10px}
+        .page-size{display:flex;align-items:center;gap:6px;font-size:.82rem;color:#4b5563}
+        .page-size select{padding:6px 8px;font-size:.82rem}
+        .search-box{display:flex;gap:6px;flex:1 1 320px;justify-content:flex-end}
+        .search-box select{flex:0 0 160px;padding:6px 8px;font-size:.82rem}
+        .search-box input{flex:1 1 220px;padding:6px 10px;font-size:.82rem}
+        .pager{display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 0 2px;
+            font-size:.82rem;color:#4b5563}
+        .pager button{padding:5px 10px;border:1px solid #dfe3ec;background:#fff;border-radius:6px;cursor:pointer}
+        .pager button:disabled{opacity:.45;cursor:default}
         table{width:100%;border-collapse:collapse;font-size:.85rem}
         th,td{text-align:left;padding:9px 8px;border-bottom:1px solid #eef0f4;vertical-align:top}
         th{font-weight:600;color:#4b5563;font-size:.73rem;text-transform:uppercase;letter-spacing:.35px}
@@ -667,15 +684,44 @@ header('Cache-Control: no-store');
                         <button type="button" class="filter" data-filter="mine">Мои</button>
                         <button type="button" class="filter is-active" data-filter="active">В работе</button>
                         <button type="button" class="filter" data-filter="review">На проверке</button>
+                        <button type="button" class="filter" data-filter="rework">На доработке
+                            <span class="filter-badge" id="reworkBadge"><?= (int)$reworkCount ?></span>
+                        </button>
                         <button type="button" class="filter" data-filter="done">Согласовано</button>
                         <button type="button" class="filter" data-filter="archive">Архив</button>
                     <?php else: ?>
                         <button type="button" class="filter<?= $defaultFilter === 'mine-all' ? ' is-active' : '' ?>" data-filter="mine-all">Мои все</button>
                         <button type="button" class="filter<?= $defaultFilter === 'mine-active' ? ' is-active' : '' ?>" data-filter="mine-active">Мои в работе</button>
                         <button type="button" class="filter<?= $defaultFilter === 'mine-approval' ? ' is-active' : '' ?>" data-filter="mine-approval">На согласовании</button>
+                        <button type="button" class="filter" data-filter="mine-rework">Мои доработки
+                            <span class="filter-badge" id="reworkBadge"><?= (int)$reworkCount ?></span>
+                        </button>
                         <button type="button" class="filter<?= $defaultFilter === 'mine-done' ? ' is-active' : '' ?>" data-filter="mine-done">Мои согласованы</button>
                         <button type="button" class="filter<?= $defaultFilter === 'mine-archive' ? ' is-active' : '' ?>" data-filter="mine-archive">Мои архив</button>
                     <?php endif; ?>
+                </div>
+            </div>
+
+            <div class="list-controls">
+                <label class="page-size">Показывать
+                    <select id="pageSize">
+                        <option value="20">20</option>
+                        <option value="50" selected>50</option>
+                        <option value="100">100</option>
+                        <option value="200">200</option>
+                    </select>
+                </label>
+                <div class="search-box">
+                    <select id="searchField">
+                        <option value="company">Компания</option>
+                        <option value="initiator">Инициатор</option>
+                        <option value="responsible">Исполнитель</option>
+                        <option value="approvers">Проверяющие</option>
+                        <option value="auditors">Наблюдатели</option>
+                        <option value="status">Статус</option>
+                        <option value="task">Задача</option>
+                    </select>
+                    <input type="search" id="searchText" placeholder="Текст для поиска">
                 </div>
             </div>
 
@@ -698,6 +744,7 @@ header('Cache-Control: no-store');
                     <tbody id="contractsBody"><?= $rowsHtml ?></tbody>
                 </table>
             </div>
+            <div class="pager" id="pager"></div>
         </div>
     </div>
 
@@ -920,9 +967,9 @@ header('Cache-Control: no-store');
 <div class="modal" id="scanModal">
     <div class="modal__box">
         <h3 id="scanModalTitle">Приложить скан договора</h3>
-        <p class="muted small" style="margin:0 0 12px">
-            PDF, JPG или PNG до <?= (int)B24_SCAN_MAX_MB ?> МБ. Файл прикрепится к задаче,
-            после этого договор уйдёт проверяющему.
+        <p class="muted small" style="margin:0 0 12px" id="scanModalHint">
+            PDF, JPG или PNG до <?= (int)B24_SCAN_MAX_MB ?> МБ. К задаче скан попадёт
+            только после полного согласования — с суффиксом «_согласован».
         </p>
         <input type="file" id="scanFile" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png">
         <div class="modal__actions">
@@ -960,6 +1007,7 @@ header('Cache-Control: no-store');
     var toastTimer = null;
     var confirmId = null;
     var confirmReplace = false;
+    var confirmResubmit = false;
 
     function esc(value) {
         return String(value === null || value === undefined ? '' : value)
@@ -1758,6 +1806,7 @@ header('Cache-Control: no-store');
 
     function setFilter(name) {
         currentFilter = name;
+        currentPage = 1;
         document.querySelectorAll('.filter').forEach(function (button) {
             button.classList.toggle('is-active', button.getAttribute('data-filter') === name);
         });
@@ -1838,6 +1887,7 @@ header('Cache-Control: no-store');
             var key = th.getAttribute('data-sort');
             var dir = sortState.key === key ? -sortState.dir : (key === 'created' ? -1 : 1);
             sortState = {key: key, dir: dir};
+            currentPage = 1;
             sortContractsBy(key, dir);
         });
     });
@@ -1845,15 +1895,23 @@ header('Cache-Control: no-store');
     sortContractsBy('created', -1);
     applyFilter();
 
+    var currentPage = 1;
+    var pageSize = 50;
+    var searchField = 'company';
+    var searchText = '';
+    var pager = document.getElementById('pager');
+
     function applyFilter() {
         if (!contractsBody) {
             return;
         }
         var rows = contractsBody.querySelectorAll('tr[data-id]');
-        var visible = 0;
+        var visibleRows = [];
 
         var mineOnly = currentFilter.indexOf('mine') === 0;
         var baseFilter = mineOnly ? currentFilter.replace('mine-', '') : currentFilter;
+        var searchIndexes = {company: 0, initiator: 1, responsible: 2, approvers: 3, auditors: 4, created: 5, status: 6, task: 7};
+        var searchIndex = searchIndexes[searchField];
 
         rows.forEach(function (row) {
             var status = row.getAttribute('data-status');
@@ -1868,6 +1926,8 @@ header('Cache-Control: no-store');
                 show = status === 'on_review';
             } else if (baseFilter === 'approval') {
                 show = status === 'on_review' && canApprove;
+            } else if (baseFilter === 'rework') {
+                show = status === 'rejected';
             } else if (baseFilter === 'done') {
                 show = status === 'approved';
             } else if (baseFilter === 'archive') {
@@ -1884,16 +1944,84 @@ header('Cache-Control: no-store');
                 }
             }
 
-            row.style.display = show ? '' : 'none';
+            if (show && searchText !== '') {
+                var cell = row.children[searchIndex];
+                var haystack = cell ? (cell.textContent || '') : (row.textContent || '');
+                show = haystack.toLowerCase().indexOf(searchText.toLowerCase()) !== -1;
+            }
+
+            row.style.display = 'none';
             if (show) {
-                visible++;
+                visibleRows.push(row);
             }
         });
 
+        var total = visibleRows.length;
+        var pages = Math.max(1, Math.ceil(total / pageSize));
+        if (currentPage > pages) {
+            currentPage = pages;
+        }
+        var start = (currentPage - 1) * pageSize;
+        var end = Math.min(start + pageSize, total);
+        for (var i = start; i < end; i++) {
+            visibleRows[i].style.display = '';
+        }
+
         var emptyRow = contractsBody.querySelector('.empty');
         if (emptyRow) {
-            emptyRow.parentNode.style.display = visible ? 'none' : '';
+            emptyRow.parentNode.style.display = total ? 'none' : '';
         }
+
+        if (pager) {
+            if (total <= pageSize) {
+                pager.innerHTML = total
+                    ? '<span>Показано ' + total + ' из ' + total + '</span>'
+                    : '';
+            } else {
+                pager.innerHTML = '<button type="button" data-page="prev"' + (currentPage <= 1 ? ' disabled' : '') + '>←</button>'
+                    + '<span>Страница ' + currentPage + ' из ' + pages + ' · показано ' + (start + 1) + '–' + end + ' из ' + total + '</span>'
+                    + '<button type="button" data-page="next"' + (currentPage >= pages ? ' disabled' : '') + '>→</button>';
+            }
+        }
+    }
+
+    if (pager) {
+        pager.addEventListener('click', function (event) {
+            var button = event.target.closest ? event.target.closest('[data-page]') : null;
+            if (!button || button.disabled) {
+                return;
+            }
+            currentPage += button.getAttribute('data-page') === 'next' ? 1 : -1;
+            applyFilter();
+        });
+    }
+
+    var pageSizeSelect = document.getElementById('pageSize');
+    if (pageSizeSelect) {
+        pageSize = Number(pageSizeSelect.value) || 50;
+        pageSizeSelect.addEventListener('change', function () {
+            pageSize = Number(pageSizeSelect.value) || 50;
+            currentPage = 1;
+            applyFilter();
+        });
+    }
+
+    var searchFieldSelect = document.getElementById('searchField');
+    var searchTextInput = document.getElementById('searchText');
+    if (searchFieldSelect) {
+        searchField = searchFieldSelect.value || 'company';
+        searchFieldSelect.addEventListener('change', function () {
+            searchField = searchFieldSelect.value;
+            currentPage = 1;
+            applyFilter();
+        });
+    }
+    if (searchTextInput) {
+        searchTextInput.addEventListener('input', function () {
+            searchText = searchTextInput.value.trim();
+            currentPage = 1;
+            applyFilter();
+        });
     }
 
     document.querySelectorAll('.filter').forEach(function (button) {
@@ -1924,6 +2052,10 @@ header('Cache-Control: no-store');
                 if (badge) {
                     badge.textContent = data.pending || 0;
                     badge.hidden = !data.pending;
+                }
+                var reworkBadge = document.getElementById('reworkBadge');
+                if (reworkBadge) {
+                    reworkBadge.textContent = data.rework || 0;
                 }
                 applyFilter();
             });
@@ -1962,12 +2094,19 @@ header('Cache-Control: no-store');
         var action = button.getAttribute('data-action');
         var id = button.getAttribute('data-id');
 
-        if (action === 'confirm') {
+        if (action === 'confirm' || action === 'resubmit') {
             confirmId = id;
-            confirmReplace = button.getAttribute('data-replace') === '1';
-            document.getElementById('scanModalTitle').textContent = confirmReplace
-                ? 'Изменить скан договора'
+            confirmReplace = false;
+            confirmResubmit = action === 'resubmit';
+            document.getElementById('scanModalTitle').textContent = confirmResubmit
+                ? 'Отправить на согласование повторно'
                 : 'Приложить скан договора';
+            document.getElementById('scanModalHint').textContent = confirmResubmit
+                ? 'Можно оставить текущий скан или выбрать новый файл. После отправки проверка начнётся с первой стадии.'
+                : 'PDF, JPG или PNG до ' + APP.scanMaxMb + ' МБ. К задаче скан попадёт только после полного согласования — с суффиксом «_согласован».';
+            document.getElementById('scanSubmit').textContent = confirmResubmit
+                ? 'Отправить повторно'
+                : 'Отправить на проверку';
             document.getElementById('scanFile').value = '';
             hideMsg('scanMsg');
             document.getElementById('scanModal').classList.add('is-open');
@@ -2080,25 +2219,29 @@ header('Cache-Control: no-store');
 
     document.getElementById('scanSubmit').addEventListener('click', function () {
         var fileInput = document.getElementById('scanFile');
-        if (!fileInput.files || !fileInput.files.length) {
+        var scanFile = fileInput.files && fileInput.files.length ? fileInput.files[0] : null;
+        if (!scanFile && !confirmResubmit) {
             showMsg('scanMsg', 'Выберите файл скана.', 'err');
             return;
         }
-        var scanFile = fileInput.files[0];
-        var scanExt = (scanFile.name.split('.').pop() || '').toLowerCase();
-        if (APP.scanExtensions.indexOf(scanExt) === -1) {
-            showMsg('scanMsg', 'Формат скана не разрешён. Можно PDF, JPG или PNG.', 'err');
-            return;
-        }
-        if (scanFile.size > APP.scanMaxMb * 1024 * 1024) {
-            showMsg('scanMsg', 'Файл больше ' + APP.scanMaxMb + ' МБ.', 'err');
-            return;
+        if (scanFile) {
+            var scanExt = (scanFile.name.split('.').pop() || '').toLowerCase();
+            if (APP.scanExtensions.indexOf(scanExt) === -1) {
+                showMsg('scanMsg', 'Формат скана не разрешён. Можно PDF, JPG или PNG.', 'err');
+                return;
+            }
+            if (scanFile.size > APP.scanMaxMb * 1024 * 1024) {
+                showMsg('scanMsg', 'Файл больше ' + APP.scanMaxMb + ' МБ.', 'err');
+                return;
+            }
         }
         if (!confirmId) {
             return;
         }
-        if (!window.confirm(confirmReplace
-            ? 'Заменить скан и отправить договор на проверку?'
+        if (!window.confirm(confirmResubmit
+            ? (scanFile
+                ? 'Заменить скан и отправить договор на согласование повторно?'
+                : 'Отправить договор на согласование повторно с текущим сканом?')
             : 'Приложить скан и отправить договор на проверку?')) {
             return;
         }
@@ -2111,7 +2254,9 @@ header('Cache-Control: no-store');
         body.append('action', 'confirm_contract');
         body.append('page_token', APP.pageToken);
         body.append('contract_id', confirmId);
-        body.append('scan', fileInput.files[0]);
+        if (scanFile) {
+            body.append('scan', scanFile);
+        }
 
         fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
             .then(function (response) { return response.text(); })
@@ -2129,12 +2274,14 @@ header('Cache-Control: no-store');
                 scanModal.classList.remove('is-open');
                 if (data.warning) {
                     toast(data.warning, true);
+                } else if (confirmResubmit) {
+                    toast(scanFile
+                        ? 'Скан заменён, договор снова на согласовании'
+                        : 'Договор отправлен на согласование повторно');
                 } else {
-                    toast(confirmReplace
-                        ? 'Скан заменён, договор снова у проверяющего'
-                        : 'Скан приложен, договор у проверяющего');
+                    toast('Скан приложен, договор у проверяющего');
                 }
-                confirmReplace = false;
+                confirmResubmit = false;
                 refreshContracts();
             })
             .catch(function (error) {

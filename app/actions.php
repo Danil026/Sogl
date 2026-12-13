@@ -224,15 +224,20 @@ function b24_action_contracts(): void
     $contracts = b24_contracts_visible_list(b24_contracts_all(), $viewerId, $viewAll);
 
     $pending = 0;
+    $rework = 0;
     foreach ($contracts as $contract) {
         if (b24_contract_can_approve($contract, $viewerId)) {
             $pending++;
+        }
+        if ((string)($contract['status'] ?? '') === 'rejected') {
+            $rework++;
         }
     }
 
     b24_json([
         'html'    => b24_contract_rows_html($contracts, $viewerId, $isAdmin),
         'pending' => $pending,
+        'rework'  => $rework,
         'total'   => count($contracts),
     ]);
 }
