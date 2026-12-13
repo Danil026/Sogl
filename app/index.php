@@ -1892,14 +1892,20 @@ header('Cache-Control: no-store');
         });
     });
 
-    sortContractsBy('created', -1);
-    applyFilter();
-
     var currentPage = 1;
     var pageSize = 50;
     var searchField = 'company';
     var searchText = '';
     var pager = document.getElementById('pager');
+
+    sortContractsBy('created', -1);
+    try {
+        applyFilter();
+    } catch (error) {
+        if (window.console) {
+            console.error('Не удалось отрисовать список договоров', error);
+        }
+    }
 
     function applyFilter() {
         if (!contractsBody) {
@@ -1907,6 +1913,11 @@ header('Cache-Control: no-store');
         }
         var rows = contractsBody.querySelectorAll('tr[data-id]');
         var visibleRows = [];
+
+        pageSize = Number(pageSize) || 50;
+        currentPage = Number(currentPage) || 1;
+        searchField = searchField || 'company';
+        var query = (searchText || '').trim().toLowerCase();
 
         var mineOnly = currentFilter.indexOf('mine') === 0;
         var baseFilter = mineOnly ? currentFilter.replace('mine-', '') : currentFilter;
@@ -1944,10 +1955,10 @@ header('Cache-Control: no-store');
                 }
             }
 
-            if (show && searchText !== '') {
+            if (show && query !== '') {
                 var cell = row.children[searchIndex];
                 var haystack = cell ? (cell.textContent || '') : (row.textContent || '');
-                show = haystack.toLowerCase().indexOf(searchText.toLowerCase()) !== -1;
+                show = haystack.toLowerCase().indexOf(query) !== -1;
             }
 
             row.style.display = 'none';
