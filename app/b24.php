@@ -783,11 +783,18 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
         );
     }
 
-    $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
-    if ($api3 && !preg_match('~/api$~', $endpoint)) {
-        $endpoint .= '/api';
-    }
     $token = (string)($ctx['access_token'] ?? '');
+    $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
+    if ($api3) {
+        if (!preg_match('~/api$~', $endpoint)) {
+            $endpoint .= '/api';
+        }
+        // REST 3.0 на портале ожидает полный путь с ID и токеном.
+        $apiUserId = (int)($ctx['user_id'] ?? 0);
+        if ($apiUserId > 0 && $token !== '') {
+            $endpoint .= '/' . $apiUserId . '/' . rawurlencode($token);
+        }
+    }
 
     if ($endpoint === '' || $token === '') {
         return [
@@ -2334,7 +2341,8 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
             'desc'  => b24_clean($res['error_description'] ?? ''),
             'task'  => $taskId,
             'scope' => (string)($ctx['scope'] ?? ''),
-            'url'   => rtrim((string)($ctx['endpoint'] ?? ''), '/') . '/api/tasks.task.result.add',
+            'url'   => rtrim((string)($ctx['endpoint'] ?? ''), '/') . '/api/'
+                . (int)($ctx['user_id'] ?? 0) . '/***/tasks.task.result.add',
         ]);
 
         // На некоторых порталах REST 3.0-метод ещё не заведён, но старый
