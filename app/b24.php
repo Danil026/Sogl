@@ -398,7 +398,15 @@ function b24_frame_auth(): ?array
         'expires_in'        => max(60, (int)($post['AUTH_EXPIRES'] ?? $get['AUTH_EXPIRES'] ?? 3600)),
         'application_token' => (string)($post['APPLICATION_TOKEN'] ?? $get['APPLICATION_TOKEN'] ?? ''),
         'member_id'         => (string)($post['member_id'] ?? $get['member_id'] ?? ''),
-        'scope'             => (string)($post['APPLICATION_SCOPE'] ?? $get['APPLICATION_SCOPE'] ?? ''),
+        'scope'             => (string)(
+            $post['APPLICATION_SCOPE']
+            ?? $get['APPLICATION_SCOPE']
+            ?? $post['SCOPE']
+            ?? $get['SCOPE']
+            ?? $post['AUTH_SCOPE']
+            ?? $get['AUTH_SCOPE']
+            ?? ''
+        ),
         'language'          => (string)($get['LANG'] ?? $post['LANG'] ?? ''),
     ];
 }
@@ -786,14 +794,18 @@ function b24_call(array &$ctx, string $method, array $params = [], int $attempt 
     $token = (string)($ctx['access_token'] ?? '');
     $endpoint = rtrim((string)($ctx['endpoint'] ?? ''), '/');
     if ($api3) {
-        if (!preg_match('~/api$~', $endpoint)) {
-            $endpoint .= '/api';
-        }
-        // REST 3.0 на портале ожидает полный путь с ID и токеном.
+        $domain = trim((string)($ctx['domain'] ?? ''));
         $apiUserId = (int)($ctx['user_id'] ?? 0);
-        if ($apiUserId > 0 && $token !== '') {
-            $endpoint .= '/' . $apiUserId . '/' . rawurlencode($token);
+        if ($domain === '' || $apiUserId <= 0 || $token === '') {
+            return [
+                'error'             => 'NO_TOKEN',
+                'error_description' => 'Для REST 3.0 нужен домен, ID сотрудника и токен.',
+            ];
         }
+        $scheme = ((int)($ctx['protocol'] ?? 1)) === 0 ? 'http' : 'https';
+        // Собираем от домена, без /rest/ из endpoint — иначе получается //api.
+        $endpoint = $scheme . '://' . $domain . '/rest/api/'
+            . $apiUserId . '/' . rawurlencode($token);
     }
 
     if ($endpoint === '' || $token === '') {
@@ -2331,8 +2343,9 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
     // 2. Текстовый результат REST 3.0. Никаких дублирующих сообщений.
     $res = b24_user_or_service_call($ctx, 'tasks.task.result.add', [
         'fields' => [
-            'taskId' => $taskId,
-            'text'   => $text,
+            'taskId'  => $taskId,
+            'text'    => $text,
+            'fileIds' => $fileId > 0 ? [$fileId] : [],
         ],
     ], true);
     if (isset($res['error'])) {
@@ -2344,23 +2357,6 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
             'url'   => rtrim((string)($ctx['endpoint'] ?? ''), '/') . '/api/'
                 . (int)($ctx['user_id'] ?? 0) . '/***/tasks.task.result.add',
         ]);
-
-        // На некоторых порталах REST 3.0-метод ещё не заведён, но старый
-        // маршрут может работать. Пробуем его только после METHODNOTFOUND.
-        if (strpos((string)$res['error'], 'METHODNOTFOUND') !== false) {
-            $legacy = b24_user_or_service_call($ctx, 'tasks.task.result.add', [
-                'fields' => [
-                    'taskId' => $taskId,
-                    'text'   => $text,
-                ],
-            ]);
-            if (!isset($legacy['error'])) {
-                b24_log('tasks.task.result.add: добавлен через старый маршрут', [
-                    'task' => $taskId,
-                ]);
-                return true;
-            }
-        }
         return false;
     }
 
@@ -2369,26 +2365,6 @@ function b24_add_task_result(array &$ctx, int $taskId, string $text, int $fileId
         'text' => $text,
     ]);
     return true;
-}
-
-function b24_disable_result_required(array &$ctx, int $taskId): void
-{
-    if ($taskId <= 0) {
-        return;
-    }
-    $res = b24_user_or_service_call($ctx, 'tasks.task.update', [
-        'taskId' => $taskId,
-        'fields' => [
-            'SE_PARAMETER' => [['VALUE' => 'N', 'CODE' => 3]],
-        ],
-    ]);
-    if (isset($res['error'])) {
-        b24_log('tasks.task.update (результат): ошибка', [
-            'error' => (string)$res['error'],
-            'desc'  => b24_clean($res['error_description'] ?? ''),
-            'task'  => $taskId,
-        ]);
-    }
 }
 
 /* ==================================================================

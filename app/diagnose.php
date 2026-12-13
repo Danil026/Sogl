@@ -218,6 +218,26 @@ foreach ($userRows as $scopeRow) {
         break;
     }
 }
+if ($scopeText === '' && $userRows) {
+    foreach ($userFiles as $scopeFile) {
+        $scopeCtx = b24_read_json($scopeFile);
+        if (!is_array($scopeCtx) || empty($scopeCtx['access_token'])) {
+            continue;
+        }
+        $appInfo = b24_call($scopeCtx, 'app.info', []);
+        $rawScope = $appInfo['result']['SCOPE']
+            ?? $appInfo['result']['scope']
+            ?? $appInfo['result']['SCOPE_LIST']
+            ?? '';
+        if (is_array($rawScope)) {
+            $rawScope = implode(',', $rawScope);
+        }
+        if ((string)$rawScope !== '') {
+            $scopeText = (string)$rawScope;
+            break;
+        }
+    }
+}
 if ($scopeText === '') {
     b24_diag_add(
         $checks,
