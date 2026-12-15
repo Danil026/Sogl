@@ -217,6 +217,28 @@ function b24_action_restore_contract(): void
  * Обновление таблицы договоров
  * ================================================================== */
 
+function b24_action_contract_details(): void
+{
+    $ctx = b24_action_page_ctx();
+    $contractId = (string)($_POST['contract_id'] ?? '');
+    $contract = b24_contract_get($contractId);
+    if ($contract === null) {
+        b24_json(['error' => 'Договор не найден.'], 404);
+    }
+    $viewerId = (int)$ctx['user_id'];
+    $isAdmin = b24_is_admin($viewerId);
+    $viewAll = b24_can_view_all($viewerId);
+    if (!b24_contract_visible($contract, $viewerId, $viewAll)) {
+        b24_json(['error' => 'Нет доступа к этому договору.'], 403);
+    }
+    $number = (int)($contract['number'] ?? 0);
+    b24_json([
+        'success' => true,
+        'title'   => 'Согласование' . ($number > 0 ? ' №' . $number : ''),
+        'html'    => b24_contract_details_html($contract, $viewerId, $isAdmin),
+    ]);
+}
+
 function b24_action_contracts(): void
 {
     $ctx = b24_action_page_ctx();
@@ -311,6 +333,7 @@ function b24_action_save_settings(): void
         'show_expand_button' => array_key_exists('show_expand_button', $_POST)
             ? !empty($_POST['show_expand_button'])
             : true,
+        'app_url' => trim((string)($_POST['app_url'] ?? '')),
     ]);
 
     if (!$saved) {

@@ -220,7 +220,7 @@ if (!defined('B24_DOCUMENT_TYPES')) {
  * {initiator} — инициатор, {date} — дата запуска.
  */
 if (!defined('B24_TASK_TITLE_TEMPLATE')) {
-    define('B24_TASK_TITLE_TEMPLATE', 'Согласование договора | {type} — {company} | {date}');
+    define('B24_TASK_TITLE_TEMPLATE', 'Согласование договора №{number} | {type} — {company} | {date}');
 }
 
 /* ------------------------------------------------------------------
@@ -292,6 +292,7 @@ if (!defined('B24_REGISTRY_FIELDS')) {
     $b24RegistryFieldsData = $b24RegistryFieldsEnv ? json_decode($b24RegistryFieldsEnv, true) : null;
     define('B24_REGISTRY_FIELDS', is_array($b24RegistryFieldsData) ? $b24RegistryFieldsData : [
         'name'         => 'NAME',
+        'number'       => '', // например PROPERTY_116 — номер согласования
         'company_crm'  => '', // например PROPERTY_101
         'company_text' => '', // например PROPERTY_102
         'document_type' => '', // например PROPERTY_111
@@ -314,6 +315,7 @@ if (!defined('B24_REGISTRY_FIELD_FORMAT')) {
         'company_crm'  => 'crm',
         'company_text' => 'text',
         'document_type' => 'text',
+        'number'       => 'text',
         'contract_json' => 'text',
         'initiator'    => 'user',
         'responsible'  => 'user',
@@ -359,6 +361,10 @@ if (!defined('B24_DESCRIPTION_TEMPLATE_DEFAULT')) {
 if (!defined('B24_SHOW_EXPAND_BUTTON')) {
     define('B24_SHOW_EXPAND_BUTTON', true);
 }
+if (!defined('B24_APP_URL')) {
+    $b24AppUrlEnv = getenv('B24_APP_URL');
+    define('B24_APP_URL', $b24AppUrlEnv !== false ? trim((string)$b24AppUrlEnv) : '');
+}
 if (!defined('B24_SCAN_FOLDER_ID')) {
     $b24ScanFolderEnv = getenv('B24_SCAN_FOLDER_ID');
     define('B24_SCAN_FOLDER_ID', $b24ScanFolderEnv !== false ? (int)$b24ScanFolderEnv : 0);
@@ -387,7 +393,7 @@ if (!defined('B24_DRAFT_EXTENSIONS')) {
     ]);
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '7.5');
+    define('B24_APP_VERSION', '8.1');
 }
 
 /* ------------------------------------------------------------------

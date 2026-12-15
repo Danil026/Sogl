@@ -33,6 +33,7 @@ function b24_registry_schema(): array
 {
     return [
         'company_crm'  => ['NAME' => 'Компания CRM',   'TYPE' => 'S:ECrm',      'CODE' => 'COMPANY_CRM', 'SORT' => 100],
+        'number'       => ['NAME' => 'Номер согласования','TYPE' => 'S',        'CODE' => 'NUMBER',      'SORT' => 105],
         'company_text' => ['NAME' => 'Компания (текст)','TYPE' => 'S',          'CODE' => 'COMPANY_TEXT','SORT' => 110],
         'initiator'    => ['NAME' => 'Кто запустил',    'TYPE' => 'S:employee',  'CODE' => 'INITIATOR',   'SORT' => 200],
         'responsible'  => ['NAME' => 'Исполнитель',     'TYPE' => 'S:employee',  'CODE' => 'RESPONSIBLE', 'SORT' => 300],

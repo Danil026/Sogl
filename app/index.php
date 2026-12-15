@@ -52,6 +52,9 @@ if ($requestMethod === 'POST' && $action !== '') {
         case 'restore_contract':
             b24_action_restore_contract();
             break;
+        case 'contract_details':
+            b24_action_contract_details();
+            break;
         case 'contracts':
             b24_action_contracts();
             break;
@@ -144,6 +147,7 @@ if (!in_array($companySource, ['crm', 'lists', 'manual'], true)) {
 b24_contracts_sync_registry($ctx);
 
 $contracts = b24_contracts_visible_list(b24_contracts_all(), $me, $viewAll);
+$nextContractNumber = b24_contract_next_number();
 
 $pendingApprovals = 0;
 $reworkCount = 0;
@@ -157,6 +161,16 @@ foreach ($contracts as $contract) {
 }
 
 $defaultFilter = $viewAll ? 'active' : ($pendingApprovals > 0 ? 'mine-approval' : 'mine-active');
+$initialTab = (string)($_GET['tab'] ?? '') === 'contracts' ? 'contracts' : 'new';
+$allowedFilters = [
+    'all', 'mine', 'active', 'review', 'rework', 'done', 'archive',
+    'mine-all', 'mine-active', 'mine-approval', 'mine-rework', 'mine-done', 'mine-archive',
+];
+$requestedFilter = (string)($_GET['filter'] ?? '');
+if (in_array($requestedFilter, $allowedFilters, true)) {
+    $defaultFilter = $requestedFilter;
+}
+$openContractId = (string)($_GET['open'] ?? '');
 
 $rowsHtml = b24_contract_rows_html($contracts, $me, $isAdmin);
 
@@ -214,6 +228,7 @@ $descriptionTemplate = (string)($settings['description_template'] ?? B24_DESCRIP
 $showExpandButton = array_key_exists('show_expand_button', $settings)
     ? !empty($settings['show_expand_button'])
     : true;
+$appUrlSetting = (string)($settings['app_url'] ?? B24_APP_URL);
 $defaultExecutorSelf = array_key_exists('default_executor_self', $settings)
     ? !empty($settings['default_executor_self'])
     : true;
@@ -532,6 +547,14 @@ header('Cache-Control: no-store');
         .modal__box{background:#fff;border-radius:14px;padding:22px 24px;max-width:460px;width:100%;
             box-shadow:0 20px 50px rgba(16,24,40,.25)}
         .modal__box h3{margin:0 0 6px;font-size:1.05rem}
+        .modal__box--details{max-width:860px}
+        .details-list{display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto;padding-right:4px}
+        .detail-row{display:grid;grid-template-columns:180px 1fr;gap:12px;font-size:.86rem}
+        .detail-label{color:#6b7280}
+        .detail-value{overflow-wrap:anywhere}
+        .detail-history-title{margin:14px 0 6px;font-size:.9rem}
+        .detail-history{font-size:.8rem;color:#4b5563;max-height:150px;overflow:auto}
+        .detail-actions{margin-top:14px}
         .modal__actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
         /* настройки */
         .map-row{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
@@ -581,8 +604,8 @@ header('Cache-Control: no-store');
     </div>
 
     <div class="tabs">
-        <button type="button" class="tab is-active" data-tab="new">Новое согласование</button>
-        <button type="button" class="tab" data-tab="contracts">
+        <button type="button" class="tab<?= $initialTab === 'new' ? ' is-active' : '' ?>" data-tab="new">Новое согласование</button>
+        <button type="button" class="tab<?= $initialTab === 'contracts' ? ' is-active' : '' ?>" data-tab="contracts">
             Договоры
             <?php if ($pendingApprovals > 0): ?>
                 <span class="count" id="pendingBadge"><?= (int)$pendingApprovals ?></span>
@@ -601,7 +624,7 @@ header('Cache-Control: no-store');
     </div>
 
     <!-- ================= Новое согласование ================= -->
-    <div class="panel is-active" id="panel-new">
+    <div class="panel<?= $initialTab === 'new' ? ' is-active' : '' ?>" id="panel-new">
         <div class="card">
             <h2>Запустить согласование</h2>
 
@@ -727,7 +750,7 @@ header('Cache-Control: no-store');
     </div>
 
     <!-- ================= Договоры ================= -->
-    <div class="panel" id="panel-contracts">
+    <div class="panel<?= $initialTab === 'contracts' ? ' is-active' : '' ?>" id="panel-contracts">
         <div class="banner" id="sentBanner" hidden>
             <span>Отправлено на согласование</span>
             <a class="banner__link" id="sentBannerLink" href="#" target="_blank" rel="noopener">открыть задачу</a>
@@ -849,6 +872,12 @@ header('Cache-Control: no-store');
                     Показывать кнопку «На весь экран»
                 </label>
                 <div class="help">Кнопка находится в правом верхнем углу над именем пользователя.</div>
+                <div class="field" style="margin-top:12px">
+                    <label for="appUrl">Ссылка на приложение</label>
+                    <input type="text" id="appUrl" value="<?= b24_h($appUrlSetting) ?>"
+                           placeholder="https://портал/путь-к-приложению">
+                    <div class="help">Используется в уведомлениях — ссылка «приложении».</div>
+                </div>
             </div>
 
             <div class="card">
@@ -1091,6 +1120,16 @@ header('Cache-Control: no-store');
     </div>
 </div>
 
+<div class="modal" id="contractModal">
+    <div class="modal__box modal__box--details">
+        <h3 id="contractModalTitle">Согласование</h3>
+        <div id="contractModalBody"></div>
+        <div class="modal__actions">
+            <button type="button" class="btn-small btn-ghost" id="contractModalClose">Закрыть</button>
+        </div>
+    </div>
+</div>
+
 <div class="modal" id="scanModal">
     <div class="modal__box">
         <h3 id="scanModalTitle">Приложить скан договора</h3>
@@ -1134,7 +1173,9 @@ header('Cache-Control: no-store');
         descriptionTemplate: <?= json_encode($descriptionTemplate, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
         users: <?= json_encode((object)array_combine(array_map('strval', array_keys($usersById)), array_map('b24_user_name', array_values($usersById))), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
         approversText: <?= json_encode($formApproverText, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
-        formExecutorId: <?= (int)$formExecutorId ?>
+        formExecutorId: <?= (int)$formExecutorId ?>,
+        nextContractNumber: <?= (int)$nextContractNumber ?>,
+        openContractId: <?= json_encode($openContractId, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>
     };
 
     var expandFrameBtn = document.getElementById('expandFrame');
@@ -1726,6 +1767,7 @@ header('Cache-Control: no-store');
         var dateText = pad(now.getDate()) + '.' + pad(now.getMonth() + 1) + '.' + now.getFullYear();
 
         return String(APP.titleTemplate || '{type} — {company}')
+            .replace(/\{number\}/g, APP.nextContractNumber ? String(APP.nextContractNumber) : '')
             .replace(/\{type\}/g, typeLabel)
             .replace(/\{company\}/g, company)
             .replace(/\{initiator\}/g, APP.initiatorName || '')
@@ -2038,6 +2080,7 @@ header('Cache-Control: no-store');
                     }
 
                     var contract = data.contract || {};
+                    APP.nextContractNumber = Number(contract.number || APP.nextContractNumber || 0) + 1;
                     showMsg('createMsg', 'Согласование создано, задача №' + contract.task_id
                         + '. Ссылка: ' + (contract.task_link || ''), 'ok');
 
@@ -2379,6 +2422,51 @@ header('Cache-Control: no-store');
 
     /* ---------------- подтверждение / возврат ---------------- */
 
+    var contractModal = document.getElementById('contractModal');
+
+    function closeContractModal() {
+        if (contractModal) {
+            contractModal.classList.remove('is-open');
+        }
+    }
+
+    function openContractDetails(id) {
+        if (!contractModal || !id) {
+            return;
+        }
+        var body = new FormData();
+        body.append('action', 'contract_details');
+        body.append('page_token', APP.pageToken);
+        body.append('contract_id', id);
+        fetch('', {method: 'POST', body: body, credentials: 'same-origin'})
+            .then(function (response) { return response.text(); })
+            .then(function (text) {
+                var data;
+                try { data = JSON.parse(text); } catch (e) { throw new Error('Сервер вернул не JSON.'); }
+                if (data.error) {
+                    throw new Error(data.error);
+                }
+                document.getElementById('contractModalTitle').textContent = data.title || 'Согласование';
+                document.getElementById('contractModalBody').innerHTML = data.html || '';
+                contractModal.classList.add('is-open');
+            })
+            .catch(function (error) {
+                toast(error.message, true);
+            });
+    }
+
+    if (contractModal) {
+        var contractModalClose = document.getElementById('contractModalClose');
+        if (contractModalClose) {
+            contractModalClose.addEventListener('click', closeContractModal);
+        }
+        contractModal.addEventListener('click', function (event) {
+            if (event.target === contractModal) {
+                closeContractModal();
+            }
+        });
+    }
+
     document.addEventListener('click', function (event) {
         var toggle = event.target.closest ? event.target.closest('.row-menu__toggle') : null;
         if (toggle) {
@@ -2409,6 +2497,12 @@ header('Cache-Control: no-store');
 
         var action = button.getAttribute('data-action');
         var id = button.getAttribute('data-id');
+
+        if (action === 'details') {
+            openContractDetails(id);
+            return;
+        }
+        closeContractModal();
 
         if (action === 'confirm' || action === 'resubmit') {
             confirmId = id;
@@ -2452,8 +2546,13 @@ header('Cache-Control: no-store');
         }
 
         if (action === 'reject') {
-            var reason = window.prompt('Причина возврата (необязательно):', '');
+            var reason = window.prompt('Причина возврата (обязательно):', '');
             if (reason === null) {
+                return;
+            }
+            reason = reason.trim();
+            if (reason === '') {
+                toast('Укажите причину возврата', true);
                 return;
             }
             postAction('reject_contract', {contract_id: id, reason: reason})
@@ -2774,6 +2873,7 @@ header('Cache-Control: no-store');
             body.append('description_template', document.getElementById('descriptionTemplate').value);
             body.append('show_expand_button',
                 document.getElementById('showExpandButton').checked ? '1' : '0');
+            body.append('app_url', document.getElementById('appUrl').value || '');
             body.append('default_executor_self',
                 document.getElementById('defaultExecutorSelf').checked ? '1' : '0');
             body.append('default_executor_id', document.getElementById('defaultExecutor').value || '0');
@@ -2833,6 +2933,12 @@ header('Cache-Control: no-store');
         }
         el.textContent = new Date(ts * 1000).toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'});
     })();
+
+    if (APP.openContractId) {
+        window.setTimeout(function () {
+            openContractDetails(APP.openContractId);
+        }, 50);
+    }
 
     updateTaskTitle();
     applyFilter();

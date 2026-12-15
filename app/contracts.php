@@ -109,6 +109,18 @@ function b24_contract_approvers(array $contract): array
 /**
  * @return int[] уникальные стадии по возрастанию
  */
+function b24_contract_next_number(): int
+{
+    $max = 0;
+    foreach (b24_contracts_all() as $contract) {
+        $number = (int)($contract['number'] ?? 0);
+        if ($number > $max) {
+            $max = $number;
+        }
+    }
+    return $max + 1;
+}
+
 function b24_contract_stages(array $contract): array
 {
     $stages = [];
@@ -161,6 +173,27 @@ function b24_contract_task_url(array $contract): string
     return '';
 }
 
+function b24_contract_notification_links(array $contract): string
+{
+    $settings = b24_settings();
+    $appUrl = trim((string)($settings['app_url'] ?? B24_APP_URL));
+    if ($appUrl !== '') {
+        $appUrl .= (strpos($appUrl, '?') === false ? '?' : '&')
+            . 'tab=contracts&filter=mine-approval';
+    }
+    $taskUrl = b24_contract_task_url($contract);
+    $taskId = (int)($contract['task_id'] ?? 0);
+
+    $appLine = $appUrl !== ''
+        ? 'Подтвердить действие необходимо в [url=' . $appUrl . ']приложении[/url].'
+        : 'Подтвердить действие необходимо в приложении.';
+    $taskLine = ($taskUrl !== '' && $taskId > 0)
+        ? 'В [url=' . $taskUrl . ']задаче №' . $taskId . '[/url] можно ознакомиться с историей согласований.'
+        : 'В задаче можно ознакомиться с историей согласований.';
+
+    return $appLine . "\n" . $taskLine;
+}
+
 function b24_contract_notify_scan(array &$ctx, array $contract): void
 {
     $ids = b24_contract_stage_user_ids($contract);
@@ -169,10 +202,11 @@ function b24_contract_notify_scan(array &$ctx, array $contract): void
     }
     $company = (string)($contract['company'] ?? '') ?: 'договор';
     $initiator = (string)($contract['initiator_name'] ?? 'Инициатор');
-    $link = b24_contract_task_url($contract);
-    $message = $initiator . ' приложил скан договора «' . $company . '».'
-        . ' Требуется согласование.'
-        . ($link !== '' ? "\n" . $link : '');
+    $number = (int)($contract['number'] ?? 0);
+    $message = $initiator . ' приложил скан договора «' . $company . '»'
+        . ($number > 0 ? ' (согласование №' . $number . ')' : '') . '.'
+        . "\nТребуется согласование.\n\n"
+        . b24_contract_notification_links($contract);
     foreach ($ids as $userId) {
         b24_notify_user($ctx, $userId, $message);
     }
@@ -185,11 +219,14 @@ function b24_contract_notify_rejected(array &$ctx, array $contract): void
         return;
     }
     $company = (string)($contract['company'] ?? '') ?: 'договор';
+    $number = (int)($contract['number'] ?? 0);
     $reason = trim((string)($contract['reject_reason'] ?? ''));
-    $link = b24_contract_task_url($contract);
-    $message = 'Договор «' . $company . '» возвращён на доработку.'
-        . ($reason !== '' ? ' Причина: ' . $reason . '.' : '')
-        . ($link !== '' ? "\n" . $link : '');
+    $message = 'Договор «' . $company . '»'
+        . ($number > 0 ? ' (согласование №' . $number . ')' : '')
+        . ' возвращён на доработку.'
+        . ($reason !== '' ? "\nПричина: " . $reason . '.' : '')
+        . "\n\n"
+        . b24_contract_notification_links($contract);
     b24_notify_user($ctx, $initiatorId, $message);
 }
 
@@ -505,6 +542,10 @@ function b24_registry_payload(array $contract): array
 
             case 'document_type':
                 $value = (string)($contract['document_type_label'] ?? '');
+                break;
+
+            case 'number':
+                $value = (int)($contract['number'] ?? 0) > 0 ? (string)(int)$contract['number'] : '';
                 break;
 
             case 'contract_json':
@@ -1057,11 +1098,13 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
     }
 
     $titleCompany = $noCompany ? 'без компании' : $company;
+    $contractNumber = b24_contract_next_number();
     $customTitle = trim((string)($input['task_title'] ?? ''));
     if ($customTitle !== '') {
         $title = $customTitle;
     } else {
         $title = strtr((string)B24_TASK_TITLE_TEMPLATE, [
+            '{number}'    => (string)$contractNumber,
             '{type}'      => $documentTypeLabel,
             '{company}'   => $titleCompany,
             '{initiator}' => (string)$ctx['user_name'],
@@ -1189,6 +1232,7 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
 
     $contract = [
         'id'                  => bin2hex(random_bytes(6)),
+        'number'              => $contractNumber,
         'task_id'             => 0,
         'title'               => $title,
         'task_path'           => '',
@@ -1570,6 +1614,9 @@ function b24_contract_reject(array &$ctx, string $contractId, string $reason): a
     }
 
     $reason = trim($reason);
+    if ($reason === '') {
+        return ['error' => 'Укажите причину возврата.'];
+    }
     if (function_exists('mb_substr')) {
         $reason = mb_substr($reason, 0, 500);
     } else {
@@ -1761,6 +1808,107 @@ function b24_contract_rows_html(array $contracts, int $viewerId, bool $isAdmin):
     return $html;
 }
 
+function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin): string
+{
+    $id = (string)($contract['id'] ?? '');
+    $status = (string)($contract['status'] ?? 'discussion');
+    $company = !empty($contract['no_company']) || (string)($contract['company'] ?? '') === ''
+        ? 'Без компании'
+        : (string)$contract['company'];
+    $number = (int)($contract['number'] ?? 0);
+    $taskId = (int)($contract['task_id'] ?? 0);
+    $taskLink = (string)($contract['task_link'] ?? '');
+    $scanUrl = (string)($contract['scan_url'] ?? '');
+    $scanName = (string)($contract['scan_name'] ?? '');
+    $draftNames = array_values(array_filter(array_map('strval', (array)($contract['draft_file_names'] ?? []))));
+    $finalName = (int)($contract['final_file_id'] ?? 0) > 0 && $draftNames
+        ? (string)end($draftNames)
+        : '';
+    $approverText = b24_contract_approvers_text($contract);
+    $history = array_values((array)($contract['history'] ?? []));
+    $history = array_slice($history, -12);
+
+    $files = [];
+    if ($scanUrl !== '') {
+        $files[] = '<a href="' . b24_h($scanUrl) . '" target="_blank" rel="noopener">'
+            . b24_h($scanName !== '' ? $scanName : 'скан') . '</a>';
+    }
+    if ($finalName !== '') {
+        $files[] = b24_h($finalName) . ' (в задаче)';
+    }
+    if (!$files && $draftNames) {
+        $files[] = b24_h(implode(', ', $draftNames));
+    }
+    if (!$files) {
+        $files[] = '—';
+    }
+
+    $rows = [
+        'Номер согласования' => $number > 0 ? '№' . $number : '—',
+        'Статус' => '<span class="status status--' . b24_h(b24_status_class($status)) . '">'
+            . b24_h(b24_status_label($status)) . '</span>',
+        'Компания' => b24_h($company),
+        'Тип документа' => b24_h((string)($contract['document_type_label'] ?? '—')),
+        'Инициатор' => b24_h((string)($contract['initiator_name'] ?? '—')),
+        'Исполнитель' => b24_h((string)($contract['responsible_name'] ?? '—')),
+        'Соисполнители' => b24_h(!empty($contract['accomplice_names'])
+            ? implode(', ', (array)$contract['accomplice_names']) : '—'),
+        'Наблюдатели' => b24_h(!empty($contract['auditor_names'])
+            ? implode(', ', (array)$contract['auditor_names']) : '—'),
+        'Проверяющие' => b24_h($approverText !== '' ? $approverText : '—'),
+        'Крайний срок' => b24_h((string)($contract['deadline'] ?? '—')
+            . (!empty($contract['deadline_time']) ? ' ' . $contract['deadline_time'] : '')),
+        'Задача' => $taskLink !== ''
+            ? '<a href="' . b24_h($taskLink) . '" target="_blank" rel="noopener">Задача №'
+                . $taskId . '</a>'
+            : '—',
+        'Вложения' => implode('<br>', $files),
+    ];
+    if ($status === 'rejected' && (string)($contract['reject_reason'] ?? '') !== '') {
+        $rows['Причина возврата'] = b24_h((string)$contract['reject_reason']);
+    }
+
+    $html = '<div class="details-list">';
+    foreach ($rows as $label => $value) {
+        $html .= '<div class="detail-row"><span class="detail-label">' . b24_h($label)
+            . '</span><span class="detail-value">' . $value . '</span></div>';
+    }
+    $html .= '</div>';
+
+    if ($history) {
+        $html .= '<h4 class="detail-history-title">История</h4><div class="detail-history">';
+        foreach ($history as $item) {
+            $at = (string)($item['at'] ?? '');
+            $action = (string)($item['action'] ?? '');
+            $note = (string)($item['note'] ?? '');
+            $html .= '<div><span class="muted">' . b24_h($at) . '</span> — '
+                . b24_h($action) . ($note !== '' ? ': ' . b24_h($note) : '') . '</div>';
+        }
+        $html .= '</div>';
+    }
+
+    $detailActions = [];
+    if (b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
+        $resubmit = $status === 'rejected';
+        $label = $resubmit ? 'Отправить на согласование повторно'
+            : ((int)($contract['initiator_id'] ?? 0) === $viewerId ? 'Подтвердить согласование' : 'Приложить скан');
+        $detailActions[] = '<button type="button" class="btn-small btn-confirm" data-action="'
+            . ($resubmit ? 'resubmit' : 'confirm') . '" data-id="' . b24_h($id) . '">'
+            . $label . '</button>';
+    }
+    if (b24_contract_can_approve($contract, $viewerId)) {
+        $detailActions[] = '<button type="button" class="btn-small btn-ok" data-action="approve" data-id="'
+            . b24_h($id) . '">Всё верно</button>';
+        $detailActions[] = '<button type="button" class="btn-small btn-ghost" data-action="reject" data-id="'
+            . b24_h($id) . '">Вернуть</button>';
+    }
+    if ($detailActions) {
+        $html .= '<div class="row-actions detail-actions">' . implode('', $detailActions) . '</div>';
+    }
+
+    return $html;
+}
+
 function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): string
 {
     $id = (string)($contract['id'] ?? '');
@@ -1804,6 +1952,8 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $statusTitle = $titleParts ? ' title="' . b24_h(implode('. ', $titleParts)) . '"' : '';
 
     $actions = [];
+    $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="details" data-id="'
+        . b24_h($id) . '">Перейти к согласованию</button>';
 
     if (b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
         $resubmit = $status === 'rejected';
@@ -1860,7 +2010,11 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     return '<tr data-id="' . b24_h($id) . '" data-status="' . b24_h($status) . '" data-mine="' . $isMine . '"'
         . ' data-initiated="' . $isInitiated . '" data-can-approve="' . $canApprove . '"'
         . ' data-created="' . b24_h((string)($contract['created_at'] ?? '')) . '">'
-        . '<td><strong>' . b24_h($company) . '</strong>'
+        . '<td>'
+        . ((int)($contract['number'] ?? 0) > 0
+            ? '<div class="muted small">Согласование №' . (int)$contract['number'] . '</div>'
+            : '')
+        . '<strong>' . b24_h($company) . '</strong>'
         . (!empty($contract['document_type_label'])
             ? '<div class="muted small">' . b24_h((string)$contract['document_type_label']) . '</div>'
             : '')

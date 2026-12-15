@@ -1316,6 +1316,7 @@ function b24_settings(): array
         'description_template_enabled' => false,
         'description_template' => (string)B24_DESCRIPTION_TEMPLATE_DEFAULT,
         'show_expand_button' => (bool)B24_SHOW_EXPAND_BUTTON,
+        'app_url' => (string)B24_APP_URL,
     ];
 
     $saved = b24_read_json(b24_settings_file());
@@ -1380,6 +1381,9 @@ function b24_settings(): array
     if (isset($saved['show_expand_button'])) {
         $settings['show_expand_button'] = (bool)$saved['show_expand_button'];
     }
+    if (isset($saved['app_url'])) {
+        $settings['app_url'] = trim((string)$saved['app_url']);
+    }
     if (isset($saved['approvers_as_auditors'])) {
         $settings['approvers_as_auditors'] = (bool)$saved['approvers_as_auditors'];
     }
@@ -1428,6 +1432,7 @@ function b24_save_settings(array $settings): bool
         'show_expand_button' => array_key_exists('show_expand_button', $settings)
             ? !empty($settings['show_expand_button'])
             : true,
+        'app_url' => trim((string)($settings['app_url'] ?? B24_APP_URL)),
     ];
 
     if (isset($settings['approvers']) && is_array($settings['approvers'])) {
