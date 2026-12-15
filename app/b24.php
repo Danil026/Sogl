@@ -1299,8 +1299,11 @@ function b24_settings(): array
     $configuredApprover = (int)B24_DEFAULT_APPROVER_ID;
     $defaults = [
         'default_auditors'  => b24_ids(B24_DEFAULT_AUDITOR_IDS),
+        'default_accomplices' => b24_ids(B24_DEFAULT_ACCOMPLICE_IDS),
         'default_approver'  => $configuredApprover,
         'default_approvers' => $configuredApprover > 0 ? [['id' => $configuredApprover, 'stage' => 1]] : [],
+        'default_executor_self' => (bool)B24_DEFAULT_EXECUTOR_SELF,
+        'default_executor_id'   => (int)B24_DEFAULT_EXECUTOR_ID,
         'approvers'         => [],
         'view_all'          => b24_ids(B24_VIEW_ALL_IDS),
         'scan_uploaders'    => b24_ids(B24_SCAN_UPLOADER_IDS),
@@ -1310,6 +1313,9 @@ function b24_settings(): array
         'draft_max_mb'      => (int)B24_DRAFT_MAX_MB,
         'draft_extensions'  => b24_parse_extensions(B24_DRAFT_EXTENSIONS),
         'document_types'    => b24_normalize_document_types(B24_DOCUMENT_TYPES),
+        'description_template_enabled' => false,
+        'description_template' => (string)B24_DESCRIPTION_TEMPLATE_DEFAULT,
+        'show_expand_button' => (bool)B24_SHOW_EXPAND_BUTTON,
     ];
 
     $saved = b24_read_json(b24_settings_file());
@@ -1320,6 +1326,9 @@ function b24_settings(): array
     $settings = $defaults;
     if (isset($saved['default_auditors'])) {
         $settings['default_auditors'] = b24_ids($saved['default_auditors']);
+    }
+    if (isset($saved['default_accomplices'])) {
+        $settings['default_accomplices'] = b24_ids($saved['default_accomplices']);
     }
     if (isset($saved['default_approvers'])) {
         $settings['default_approvers'] = b24_normalize_approvers($saved['default_approvers']);
@@ -1332,6 +1341,12 @@ function b24_settings(): array
     $settings['default_approver'] = $settings['default_approvers']
         ? (int)$settings['default_approvers'][0]['id']
         : 0;
+    if (isset($saved['default_executor_self'])) {
+        $settings['default_executor_self'] = (bool)$saved['default_executor_self'];
+    }
+    if (isset($saved['default_executor_id'])) {
+        $settings['default_executor_id'] = max(0, (int)$saved['default_executor_id']);
+    }
     if (isset($saved['view_all'])) {
         $settings['view_all'] = b24_ids($saved['view_all']);
     }
@@ -1355,6 +1370,15 @@ function b24_settings(): array
     }
     if (isset($saved['document_types'])) {
         $settings['document_types'] = b24_normalize_document_types($saved['document_types']);
+    }
+    if (isset($saved['description_template_enabled'])) {
+        $settings['description_template_enabled'] = (bool)$saved['description_template_enabled'];
+    }
+    if (isset($saved['description_template']) && trim((string)$saved['description_template']) !== '') {
+        $settings['description_template'] = (string)$saved['description_template'];
+    }
+    if (isset($saved['show_expand_button'])) {
+        $settings['show_expand_button'] = (bool)$saved['show_expand_button'];
     }
     if (isset($saved['approvers_as_auditors'])) {
         $settings['approvers_as_auditors'] = (bool)$saved['approvers_as_auditors'];
@@ -1383,9 +1407,12 @@ function b24_save_settings(array $settings): bool
 
     $normalized = [
         'default_auditors'  => b24_ids($settings['default_auditors'] ?? []),
+        'default_accomplices' => b24_ids($settings['default_accomplices'] ?? []),
         'default_approver'  => $defaultApprovers ? (int)$defaultApprovers[0]['id'] : 0,
         'default_approvers' => $defaultApprovers,
         'approvers'         => [],
+        'default_executor_self' => !empty($settings['default_executor_self']),
+        'default_executor_id'   => max(0, (int)($settings['default_executor_id'] ?? 0)),
         'view_all'          => b24_ids($settings['view_all'] ?? []),
         'scan_uploaders'    => b24_ids($settings['scan_uploaders'] ?? []),
         'approve_as_admin'  => b24_ids($settings['approve_as_admin'] ?? []),
@@ -1394,6 +1421,13 @@ function b24_save_settings(array $settings): bool
         'draft_max_mb'      => max(1, min(100, (int)($settings['draft_max_mb'] ?? B24_DRAFT_MAX_MB))),
         'draft_extensions'  => b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS) ?: b24_parse_extensions(B24_DRAFT_EXTENSIONS),
         'document_types'    => b24_normalize_document_types($settings['document_types'] ?? B24_DOCUMENT_TYPES),
+        'description_template_enabled' => !empty($settings['description_template_enabled']),
+        'description_template' => trim((string)($settings['description_template'] ?? B24_DESCRIPTION_TEMPLATE_DEFAULT)) !== ''
+            ? (string)$settings['description_template']
+            : (string)B24_DESCRIPTION_TEMPLATE_DEFAULT,
+        'show_expand_button' => array_key_exists('show_expand_button', $settings)
+            ? !empty($settings['show_expand_button'])
+            : true,
     ];
 
     if (isset($settings['approvers']) && is_array($settings['approvers'])) {
@@ -1941,6 +1975,22 @@ function b24_draft_extension(string $name): string
     return strtolower((string)pathinfo($name, PATHINFO_EXTENSION));
 }
 
+function b24_render_description_template(string $template, array $vars): string
+{
+    $normalize = static function (string $value): string {
+        return function_exists('mb_strtolower') ? mb_strtolower($value, 'UTF-8') : strtolower($value);
+    };
+    $lookup = [];
+    foreach ($vars as $key => $value) {
+        $lookup[$normalize(trim((string)$key))] = (string)$value;
+    }
+    $result = preg_replace_callback('~\{\{\s*([^{}]+?)\s*\}\}~u', static function (array $m) use ($lookup, $normalize): string {
+        $key = $normalize(trim((string)($m[1] ?? '')));
+        return array_key_exists($key, $lookup) ? $lookup[$key] : (string)($m[0] ?? '');
+    }, $template);
+    return is_string($result) ? $result : $template;
+}
+
 function b24_parse_extensions($value): array
 {
     $items = is_array($value) ? $value : preg_split('~[,\s;]+~', (string)$value);
@@ -2224,6 +2274,28 @@ function b24_copy_final_contract(array &$ctx, int $sourceId, string $sourceName,
     }
 
     return 0;
+}
+
+/**
+ * Персональное уведомление сотруднику в Битрикс24.
+ */
+function b24_notify_user(array &$ctx, int $userId, string $message): void
+{
+    if ($userId <= 0 || trim($message) === '') {
+        return;
+    }
+    $res = b24_user_or_service_call($ctx, 'im.notify', [
+        'USER_ID' => $userId,
+        'TYPE'    => 'SYSTEM',
+        'MESSAGE' => $message,
+    ]);
+    if (isset($res['error'])) {
+        b24_log('im.notify: ошибка', [
+            'user'  => $userId,
+            'error' => (string)$res['error'],
+            'desc'  => b24_clean($res['error_description'] ?? ''),
+        ]);
+    }
 }
 
 /**

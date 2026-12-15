@@ -126,11 +126,11 @@ $usersById = [];
 foreach ($users as $user) {
     $usersById[(int)($user['ID'] ?? 0)] = $user;
 }
-
 $me = (int)$ctx['user_id'];
 $selfName = (string)$ctx['user_name'];
 $isAdmin = b24_is_admin($me);
 $settings = b24_settings();
+$formApproverText = b24_contract_approvers_text(['approvers' => b24_approvers_for($me)]);
 $viewAll = b24_can_view_all($me, $settings);
 $domain = (string)$ctx['domain'];
 $expiresAt = (int)$ctx['expires_at'];
@@ -168,6 +168,20 @@ foreach (b24_ids($settings['default_auditors'] ?? []) as $auditorId) {
     }
 }
 
+$accomplicePreselect = [];
+foreach (b24_ids($settings['default_accomplices'] ?? []) as $accompliceId) {
+    if (isset($usersById[$accompliceId])) {
+        $accomplicePreselect[] = ['id' => $accompliceId, 'name' => b24_user_name($usersById[$accompliceId])];
+    }
+}
+
+$formExecutorId = array_key_exists('default_executor_self', $settings)
+    ? (!empty($settings['default_executor_self']) ? $me : (int)($settings['default_executor_id'] ?? 0))
+    : $me;
+if ($formExecutorId > 0 && !isset($usersById[$formExecutorId])) {
+    $formExecutorId = 0;
+}
+
 $executorPreselect = [];
 
 $viewAllPreselect = [];
@@ -195,6 +209,18 @@ $draftMaxFiles = (int)($settings['draft_max_files'] ?? B24_DRAFT_MAX_FILES);
 $draftMaxMb = (int)($settings['draft_max_mb'] ?? B24_DRAFT_MAX_MB);
 $draftExtensionsText = implode(', ', b24_parse_extensions($settings['draft_extensions'] ?? B24_DRAFT_EXTENSIONS));
 $draftDefaultExtensionsText = implode(', ', b24_parse_extensions(B24_DRAFT_EXTENSIONS));
+$descriptionTemplateEnabled = !empty($settings['description_template_enabled']);
+$descriptionTemplate = (string)($settings['description_template'] ?? B24_DESCRIPTION_TEMPLATE_DEFAULT);
+$showExpandButton = array_key_exists('show_expand_button', $settings)
+    ? !empty($settings['show_expand_button'])
+    : true;
+$defaultExecutorSelf = array_key_exists('default_executor_self', $settings)
+    ? !empty($settings['default_executor_self'])
+    : true;
+$defaultExecutorId = (int)($settings['default_executor_id'] ?? 0);
+if ($defaultExecutorSelf) {
+    $defaultExecutorId = $me;
+}
 
 /* Крайний срок: дата по умолчанию пустая и обязательна, время — 16:50. */
 $defaultDeadlineTime = '16:50';
@@ -328,7 +354,12 @@ header('Cache-Control: no-store');
         *{box-sizing:border-box}
         body{margin:0;padding:18px;background:#f4f6f8;color:#1a1a1a;
             font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-size:15px;line-height:1.45}
-        .wrap{max-width:1180px;margin:0 auto}
+        .wrap{max-width:none;width:100%;margin:0}
+        .expand-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border:0;border-radius:999px;
+            background:#2e5bff;color:#fff;font-size:.8rem;font-weight:600;cursor:pointer;
+            box-shadow:0 4px 14px rgba(46,91,255,.28)}
+        .expand-btn:hover{background:#2448d8}
+        .topbar-right{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
         .topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;
             margin-bottom:14px;flex-wrap:wrap}
         h1{font-size:1.3rem;margin:0 0 2px}
@@ -368,6 +399,8 @@ header('Cache-Control: no-store');
             width:100%;padding:10px 12px;border:1px solid #ccd0d9;border-radius:8px;font-size:.94rem;
             font-family:inherit;background:#fff}
         .field textarea{resize:vertical;min-height:152px}
+        .template-vars{margin:6px 0 0;padding:10px 12px;background:#f7f8fb;border:1px solid #e4e7ef;
+            border-radius:8px;font-size:.8rem;line-height:1.55;color:#4b5563;white-space:pre;overflow-x:auto}
         .date-row{display:flex;gap:8px;align-items:center}
         .date-row input[type=date]{flex:1 1 auto}
         .date-row input[type=time]{flex:0 0 120px}
@@ -532,10 +565,17 @@ header('Cache-Control: no-store');
             <h1>Согласование договоров</h1>
             <div class="muted small">Договор проходит обсуждение в задаче, затем скан и проверка</div>
         </div>
-        <div class="user">
-            <div class="avatar"><?= b24_h($initials !== '' ? $initials : 'B24') ?></div>
-            <div>
-                <div class="user__name"><?= b24_h($selfName) ?><?= $isAdmin ? ' · админ' : '' ?></div>
+        <div class="topbar-right">
+            <?php if ($showExpandButton): ?>
+                <button type="button" class="expand-btn" id="expandFrame" title="Развернуть приложение на всю ширину">
+                    ⛶ На весь экран
+                </button>
+            <?php endif; ?>
+            <div class="user">
+                <div class="avatar"><?= b24_h($initials !== '' ? $initials : 'B24') ?></div>
+                <div>
+                    <div class="user__name"><?= b24_h($selfName) ?><?= $isAdmin ? ' · админ' : '' ?></div>
+                </div>
             </div>
         </div>
     </div>
@@ -613,7 +653,7 @@ header('Cache-Control: no-store');
             </div>
 
             <div class="field">
-                <label for="draftFiles">Черновик договора</label>
+                <label for="draftFiles">Черновик договора *</label>
                 <input type="file" id="draftFiles" multiple
                        accept="<?= b24_h(implode(',', array_map(static function (string $ext): string {
                            return '.' . $ext;
@@ -622,15 +662,26 @@ header('Cache-Control: no-store');
                     До <?= (int)$draftMaxFiles ?> файлов, каждый до <?= (int)$draftMaxMb ?> МБ.
                     Форматы: <?= b24_h($draftExtensionsText) ?>.
                 </div>
+                <label class="checkbox" style="margin-top:8px">
+                    <input type="checkbox" id="noDraftFiles">
+                    Нет файла для вложения
+                </label>
             </div>
 
             <div class="field">
-                <div class="field-head"><label>Исполнители *</label></div>
-                <?= b24_people_picker('executors', $users, $executorPreselect, [
-                    'firstRole'   => 'ответственный',
-                    'placeholder' => 'Выберите исполнителя',
+                <label for="executor">Исполнитель *</label>
+                <select id="executor">
+                    <?= b24_select_users($users, $formExecutorId, true) ?>
+                </select>
+                <div class="help">Исполнитель обязателен. По умолчанию подставляется инициатор или сотрудник из настроек.</div>
+            </div>
+
+            <div class="field">
+                <div class="field-head"><label>Соисполнители</label></div>
+                <?= b24_people_picker('accomplices', $users, $accomplicePreselect, [
+                    'placeholder' => 'Добавить соисполнителей',
                 ]) ?>
-                <div class="people__hint">Первый выбранный становится ответственным, остальные — соисполнителями.</div>
+                <div class="people__hint">Необязательно — соисполнителей может не быть.</div>
             </div>
 
             <div class="field">
@@ -744,6 +795,7 @@ header('Cache-Control: no-store');
                         <th class="sortable" data-sort="status">Статус<span class="sort-ico"></span></th>
                         <th class="sortable" data-sort="task">Задача<span class="sort-ico"></span></th>
                         <th>Действия</th>
+                        <th>Документ</th>
                         <th>Доп. действия</th>
                     </tr>
                     </thead>
@@ -788,6 +840,45 @@ header('Cache-Control: no-store');
                 <?= b24_people_picker('approve-as-admin', $users, $approveAdminPreselect, [
                     'placeholder' => 'Никто — только проверяющие по стадиям',
                 ]) ?>
+            </div>
+
+            <div class="card">
+                <h2>Интерфейс</h2>
+                <label class="checkbox">
+                    <input type="checkbox" id="showExpandButton" <?= $showExpandButton ? 'checked' : '' ?>>
+                    Показывать кнопку «На весь экран»
+                </label>
+                <div class="help">Кнопка находится в правом верхнем углу над именем пользователя.</div>
+            </div>
+
+            <div class="card">
+                <h2>Описание задачи по шаблону</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Если включено, описание задачи сразу заполняется шаблоном.
+                    Инициатор может отредактировать текст перед отправкой.
+                </p>
+                <label class="checkbox">
+                    <input type="checkbox" id="descriptionTemplateEnabled" <?= $descriptionTemplateEnabled ? 'checked' : '' ?>>
+                    Формировать описание по шаблону
+                </label>
+                <div class="field" style="margin-top:10px">
+                    <label for="descriptionTemplate">Шаблон</label>
+                    <textarea id="descriptionTemplate" rows="5"><?= b24_h($descriptionTemplate) ?></textarea>
+                    <div class="help">
+                        Переменные для подстановки:
+                    </div>
+                    <pre class="template-vars">{{Инициатор}}       {{initiator}}
+{{Компания}}        {{company}}
+{{ТипДокумента}}    {{type}}
+{{КрайнийСрок}}     {{deadline}}
+{{Исполнитель}}     {{responsible}}
+{{Проверяющие}}     {{approvers}}
+{{Наблюдатели}}     {{auditors}}
+{{Дата}}            {{date}}</pre>
+                    <button type="button" class="btn-ghost" id="resetDescriptionTemplate" style="margin-top:8px">
+                        Вернуть шаблон по умолчанию
+                    </button>
+                </div>
             </div>
 
             <div class="card">
@@ -838,6 +929,36 @@ header('Cache-Control: no-store');
                         <button type="button" class="map-remove" data-doc-type-remove title="Удалить">×</button>
                     </div>
                 </template>
+            </div>
+
+            <div class="card">
+                <h2>Исполнитель по умолчанию</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Кто подставляется в поле «Исполнитель» при создании договора.
+                    Если выбрано «инициатор» — им становится сотрудник, который запускает договор.
+                </p>
+                <label class="checkbox">
+                    <input type="checkbox" id="defaultExecutorSelf" <?= $defaultExecutorSelf ? 'checked' : '' ?>>
+                    Исполнитель — инициатор
+                </label>
+                <div class="field" style="margin-top:10px">
+                    <label for="defaultExecutor">Другой исполнитель</label>
+                    <select id="defaultExecutor" <?= $defaultExecutorSelf ? 'disabled' : '' ?>>
+                        <?= b24_select_users($users, $defaultExecutorId, true) ?>
+                    </select>
+                    <div class="help">Если галочка «инициатор» снята, выберите сотрудника.</div>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2>Соисполнители по умолчанию</h2>
+                <p class="muted small" style="margin:0 0 10px">
+                    Этот список подставляется в новое согласование. Соисполнители необязательны —
+                    список может быть пустым.
+                </p>
+                <?= b24_people_picker('default-accomplices', $users, $accomplicePreselect, [
+                    'placeholder' => 'Выберите соисполнителей',
+                ]) ?>
             </div>
 
             <div class="card">
@@ -1007,8 +1128,50 @@ header('Cache-Control: no-store');
         scanMaxMb: <?= (int)B24_SCAN_MAX_MB ?>,
         scanExtensions: <?= json_encode(b24_parse_extensions(B24_SCAN_EXTENSIONS), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
         draftDefaultExtensions: <?= json_encode($draftDefaultExtensionsText, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
-        defaultDocumentTypes: <?= json_encode(b24_normalize_document_types(B24_DOCUMENT_TYPES), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>
+        defaultDocumentTypes: <?= json_encode(b24_normalize_document_types(B24_DOCUMENT_TYPES), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        defaultDescriptionTemplate: <?= json_encode(B24_DESCRIPTION_TEMPLATE_DEFAULT, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        descriptionTemplateEnabled: <?= $descriptionTemplateEnabled ? 'true' : 'false' ?>,
+        descriptionTemplate: <?= json_encode($descriptionTemplate, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        users: <?= json_encode((object)array_combine(array_map('strval', array_keys($usersById)), array_map('b24_user_name', array_values($usersById))), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        approversText: <?= json_encode($formApproverText, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
+        formExecutorId: <?= (int)$formExecutorId ?>
     };
+
+    var expandFrameBtn = document.getElementById('expandFrame');
+    if (expandFrameBtn) {
+        expandFrameBtn.addEventListener('click', function () {
+            if (window.BX24 && typeof window.BX24.init === 'function'
+                && typeof window.BX24.fitWindow === 'function') {
+                try {
+                    window.BX24.init(function () {
+                        window.BX24.fitWindow();
+                    });
+                    return;
+                } catch (e) {
+                    // fallback ниже
+                }
+            }
+            var root = document.documentElement;
+            if (root.requestFullscreen) {
+                if (document.fullscreenElement) {
+                    document.exitFullscreen();
+                } else {
+                    root.requestFullscreen();
+                }
+            }
+        });
+    }
+
+    if (window.BX24 && typeof window.BX24.init === 'function'
+        && typeof window.BX24.fitWindow === 'function') {
+        try {
+            window.BX24.init(function () {
+                window.BX24.fitWindow();
+            });
+        } catch (e) {
+            // вне фрейма Битрикс24
+        }
+    }
 
     var toastTimer = null;
     var confirmId = null;
@@ -1450,6 +1613,7 @@ header('Cache-Control: no-store');
                     companyId = Number(item.id) || 0;
                     closeCompanyList();
                     updateTaskTitle();
+                    scheduleDescriptionTemplate();
                 });
                 companyList.appendChild(row);
             });
@@ -1538,6 +1702,7 @@ header('Cache-Control: no-store');
                 companyInput.placeholder = 'Выберите компанию из списка';
             }
             updateTaskTitle();
+            scheduleDescriptionTemplate();
         });
     }
 
@@ -1576,6 +1741,83 @@ header('Cache-Control: no-store');
         taskTitleInput.placeholder = title === '' ? 'Заполните компанию и тип документа' : '';
     }
 
+    var descriptionInput = document.getElementById('description');
+    var descriptionAuto = '';
+    var descriptionEdited = false;
+    var descriptionTimer = null;
+
+    function descriptionNames(ids) {
+        var names = [];
+        (ids || []).forEach(function (id) {
+            var name = APP.users && APP.users[String(id)] ? APP.users[String(id)] : '';
+            if (name) {
+                names.push(name);
+            }
+        });
+        return names.join(', ');
+    }
+
+    function buildDescriptionTemplate() {
+        var now = new Date();
+        var dateText = pad(now.getDate()) + '.' + pad(now.getMonth() + 1) + '.' + now.getFullYear();
+        var company = companyInput ? companyInput.value.trim() : '';
+        var typeKey = documentTypeSelect ? documentTypeSelect.value : '';
+        var typeLabel = (APP.documentTypes && APP.documentTypes[typeKey]) || '';
+        var deadline = document.getElementById('deadline');
+        var executorSelectForTemplate = document.getElementById('executor');
+        var executorIdForTemplate = executorSelectForTemplate
+            ? Number(executorSelectForTemplate.value) || 0
+            : 0;
+        var auditors = pickers.auditors ? pickers.auditors.getIds() : [];
+        var vars = {
+            'инициатор': APP.initiatorName || '',
+            'initiator': APP.initiatorName || '',
+            'компания': company,
+            'company': company,
+            'типдокумента': typeLabel,
+            'тип': typeLabel,
+            'type': typeLabel,
+            'крайнийсрок': deadline ? deadline.value : '',
+            'deadline': deadline ? deadline.value : '',
+            'исполнитель': descriptionNames(executorIdForTemplate ? [executorIdForTemplate] : []),
+            'responsible': descriptionNames(executorIdForTemplate ? [executorIdForTemplate] : []),
+            'проверяющие': APP.approversText || '',
+            'approvers': APP.approversText || '',
+            'наблюдатели': descriptionNames(auditors),
+            'auditors': descriptionNames(auditors),
+            'дата': dateText,
+            'date': dateText
+        };
+        var text = String(APP.descriptionTemplate || '');
+        return text.replace(/\{\{\s*([^{}]+?)\s*\}\}/g, function (match, key) {
+            var normalized = String(key).trim().toLowerCase();
+            return Object.prototype.hasOwnProperty.call(vars, normalized) ? vars[normalized] : match;
+        });
+    }
+
+    function updateDescriptionTemplate(force) {
+        if (!APP.descriptionTemplateEnabled || !descriptionInput) {
+            return;
+        }
+        if (!force && descriptionEdited) {
+            return;
+        }
+        descriptionAuto = buildDescriptionTemplate();
+        descriptionInput.value = descriptionAuto;
+    }
+
+    function scheduleDescriptionTemplate() {
+        if (!APP.descriptionTemplateEnabled) {
+            return;
+        }
+        if (descriptionTimer) {
+            window.clearTimeout(descriptionTimer);
+        }
+        descriptionTimer = window.setTimeout(function () {
+            updateDescriptionTemplate(false);
+        }, 0);
+    }
+
     if (editTaskTitle) {
         editTaskTitle.addEventListener('change', function () {
             taskTitleInput.readOnly = !editTaskTitle.checked;
@@ -1593,11 +1835,45 @@ header('Cache-Control: no-store');
     }
     if (companyInput) {
         companyInput.addEventListener('input', updateTaskTitle);
+        companyInput.addEventListener('input', scheduleDescriptionTemplate);
     }
+    if (descriptionInput) {
+        descriptionInput.addEventListener('input', function () {
+            descriptionEdited = true;
+        });
+    }
+    if (documentTypeSelect) {
+        documentTypeSelect.addEventListener('change', scheduleDescriptionTemplate);
+    }
+    var deadlineTemplateInput = document.getElementById('deadline');
+    if (deadlineTemplateInput) {
+        deadlineTemplateInput.addEventListener('change', scheduleDescriptionTemplate);
+    }
+    var executorTemplateSelect = document.getElementById('executor');
+    if (executorTemplateSelect) {
+        executorTemplateSelect.addEventListener('change', scheduleDescriptionTemplate);
+    }
+    document.addEventListener('click', function (event) {
+        if (event.target.closest && event.target.closest('.people')) {
+            scheduleDescriptionTemplate();
+        }
+    });
+    updateDescriptionTemplate(true);
 
     /* ---------------- создание ---------------- */
 
     var createBtn = document.getElementById('createBtn');
+
+    var noDraftFilesInit = document.getElementById('noDraftFiles');
+    var draftFilesInit = document.getElementById('draftFiles');
+    if (noDraftFilesInit && draftFilesInit) {
+        noDraftFilesInit.addEventListener('change', function () {
+            draftFilesInit.disabled = noDraftFilesInit.checked;
+            if (noDraftFilesInit.checked) {
+                draftFilesInit.value = '';
+            }
+        });
+    }
 
     function fieldContainer(el) {
         return el && el.closest ? el.closest('.field') : null;
@@ -1640,7 +1916,9 @@ header('Cache-Control: no-store');
         createBtn.addEventListener('click', function () {
             hideMsg('createMsg');
 
-            var executors = pickers.executors ? pickers.executors.getIds() : [];
+            var executorSelect = document.getElementById('executor');
+            var executorId = executorSelect ? Number(executorSelect.value) || 0 : 0;
+            var accomplices = pickers.accomplices ? pickers.accomplices.getIds() : [];
             var auditors = pickers.auditors ? pickers.auditors.getIds() : [];
             var company = companyInput.value.trim();
             var documentType = document.getElementById('documentType').value;
@@ -1663,7 +1941,7 @@ header('Cache-Control: no-store');
             requireField(companyInput, company !== '');
             requireField(document.getElementById('documentType'), documentType !== '');
             requireField(descriptionInput, description !== '');
-            requireField(pickers.executors ? pickers.executors.root : null, executors.length > 0);
+            requireField(executorSelect, executorId > 0);
             requireField(deadlineInput, deadlineInput.value !== '');
 
             var taskTitle = editTaskTitle && editTaskTitle.checked
@@ -1682,9 +1960,21 @@ header('Cache-Control: no-store');
             }
 
             var draftInput = document.getElementById('draftFiles');
+            var noDraftCheckbox = document.getElementById('noDraftFiles');
             var draftFiles = draftInput && draftInput.files
                 ? Array.prototype.slice.call(draftInput.files)
                 : [];
+            if (noDraftCheckbox && noDraftCheckbox.checked) {
+                draftFiles = [];
+            }
+            if (draftFiles.length === 0 && !(noDraftCheckbox && noDraftCheckbox.checked)) {
+                markFieldInvalid(draftInput, true);
+                showMsg('createMsg', 'Приложите черновик договора или отметьте «Нет файла для вложения».', 'err');
+                if (draftInput) {
+                    draftInput.focus();
+                }
+                return;
+            }
             if (draftFiles.length > APP.draftMaxFiles) {
                 showMsg('createMsg', 'Можно приложить не больше ' + APP.draftMaxFiles + ' файлов черновика.', 'err');
                 return;
@@ -1717,7 +2007,10 @@ header('Cache-Control: no-store');
             for (var i = 0; i < draftFiles.length; i++) {
                 body.append('draft_files[]', draftFiles[i]);
             }
-            body.append('executors', executors.join(','));
+            body.append('no_draft_files', noDraftCheckbox && noDraftCheckbox.checked ? '1' : '0');
+            body.append('executor', executorId > 0 ? String(executorId) : '');
+            body.append('accomplices', accomplices.join(','));
+            body.append('executors', [executorId].concat(accomplices).filter(Boolean).join(','));
             body.append('auditors', auditors.join(','));
             body.append('deadline', document.getElementById('deadline').value);
             body.append('deadline_time', document.getElementById('deadlineTime').value || '16:50');
@@ -1760,12 +2053,26 @@ header('Cache-Control: no-store');
                     }
                     updateTaskTitle();
                     document.getElementById('description').value = '';
+                    descriptionAuto = '';
+                    descriptionEdited = false;
+                    updateDescriptionTemplate(true);
                     document.getElementById('deadline').value = '';
                     var draftReset = document.getElementById('draftFiles');
-                    if (draftReset) draftReset.value = '';
+                    if (draftReset) {
+                        draftReset.value = '';
+                        draftReset.disabled = false;
+                    }
+                    var noDraftReset = document.getElementById('noDraftFiles');
+                    if (noDraftReset) {
+                        noDraftReset.checked = false;
+                    }
                     document.getElementById('urgentTask').checked = false;
-                    if (pickers.executors) {
-                        pickers.executors.reset();
+                    var executorReset = document.getElementById('executor');
+                    if (executorReset) {
+                        executorReset.value = APP.formExecutorId ? String(APP.formExecutorId) : '';
+                    }
+                    if (pickers.accomplices) {
+                        pickers.accomplices.reset();
                     }
                     if (pickers.auditors) {
                         if (editAuditors) {
@@ -2370,9 +2677,26 @@ header('Cache-Control: no-store');
             }
         });
 
+        var defaultExecutorSelf = document.getElementById('defaultExecutorSelf');
+        var defaultExecutorSelect = document.getElementById('defaultExecutor');
+        if (defaultExecutorSelf && defaultExecutorSelect) {
+            defaultExecutorSelf.addEventListener('change', function () {
+                defaultExecutorSelect.disabled = defaultExecutorSelf.checked;
+            });
+        }
+
+        var resetDescriptionTemplate = document.getElementById('resetDescriptionTemplate');
+        if (resetDescriptionTemplate) {
+            resetDescriptionTemplate.addEventListener('click', function () {
+                if (!window.confirm('Вернуть шаблон описания по умолчанию?')) {
+                    return;
+                }
+                document.getElementById('descriptionTemplate').value = APP.defaultDescriptionTemplate;
+            });
+        }
+
         var resetDraftFormats = document.getElementById('resetDraftFormats');
-        if (resetDraftFormats) {
-            resetDraftFormats.addEventListener('click', function () {
+        if (resetDraftFormats) {            resetDraftFormats.addEventListener('click', function () {
                 if (!window.confirm('Вернуть форматы черновиков по умолчанию?')) {
                     return;
                 }
@@ -2398,6 +2722,9 @@ header('Cache-Control: no-store');
             hideMsg('settingsMsg');
 
             var auditors = pickers['default-auditors'] ? pickers['default-auditors'].getIds() : [];
+            var defaultAccomplices = pickers['default-accomplices']
+                ? pickers['default-accomplices'].getIds()
+                : [];
             var viewAll = pickers['view-all'] ? pickers['view-all'].getIds() : [];
             var scanUploaders = pickers['scan-uploaders'] ? pickers['scan-uploaders'].getIds() : [];
             var approveAdmins = pickers['approve-as-admin'] ? pickers['approve-as-admin'].getIds() : [];
@@ -2434,6 +2761,7 @@ header('Cache-Control: no-store');
             body.append('action', 'save_settings');
             body.append('page_token', APP.pageToken);
             body.append('auditors', auditors.join(','));
+            body.append('default_accomplices', defaultAccomplices.join(','));
             body.append('view_all', viewAll.join(','));
             body.append('scan_uploaders', scanUploaders.join(','));
             body.append('approve_as_admin', approveAdmins.join(','));
@@ -2441,6 +2769,14 @@ header('Cache-Control: no-store');
             body.append('draft_max_mb', document.getElementById('draftMaxMb').value || '10');
             body.append('draft_extensions', document.getElementById('draftExtensions').value || '');
             body.append('document_types', JSON.stringify(documentTypes));
+            body.append('description_template_enabled',
+                document.getElementById('descriptionTemplateEnabled').checked ? '1' : '0');
+            body.append('description_template', document.getElementById('descriptionTemplate').value);
+            body.append('show_expand_button',
+                document.getElementById('showExpandButton').checked ? '1' : '0');
+            body.append('default_executor_self',
+                document.getElementById('defaultExecutorSelf').checked ? '1' : '0');
+            body.append('default_executor_id', document.getElementById('defaultExecutor').value || '0');
             body.append('approvers_as_auditors', document.getElementById('approversAsAuditors').checked ? '1' : '0');
             body.append('default_approvers', JSON.stringify(defaultApprovers));
             body.append('maps', JSON.stringify(maps));

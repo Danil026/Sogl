@@ -73,6 +73,7 @@ function b24_action_create_contract(): void
         'deadline_iso' => (string)($_POST['deadline_iso'] ?? ''),
         'allow_change_deadline' => (string)($_POST['allow_change_deadline'] ?? '1'),
         'urgent'      => (string)($_POST['urgent'] ?? '0'),
+        'no_draft_files' => !empty($_POST['no_draft_files']),
     ];
 
     $draftFiles = b24_normalize_uploaded_files($_FILES['draft_files'] ?? null);
@@ -289,6 +290,7 @@ function b24_action_save_settings(): void
 
     $saved = b24_save_settings([
         'default_auditors'  => b24_ids((string)($_POST['auditors'] ?? '')),
+        'default_accomplices' => b24_ids((string)($_POST['default_accomplices'] ?? '')),
         'default_approver'  => (int)($_POST['approver'] ?? 0),
         'default_approvers' => $defaultApprovers,
         'approvers'         => $approvers,
@@ -300,6 +302,15 @@ function b24_action_save_settings(): void
         'draft_max_mb'      => (int)($_POST['draft_max_mb'] ?? 10),
         'draft_extensions'  => (string)($_POST['draft_extensions'] ?? ''),
         'document_types'    => $documentTypes,
+        'description_template_enabled' => !empty($_POST['description_template_enabled']),
+        'description_template' => (string)($_POST['description_template'] ?? ''),
+        'default_executor_self' => array_key_exists('default_executor_self', $_POST)
+            ? !empty($_POST['default_executor_self'])
+            : true,
+        'default_executor_id' => (int)($_POST['default_executor_id'] ?? 0),
+        'show_expand_button' => array_key_exists('show_expand_button', $_POST)
+            ? !empty($_POST['show_expand_button'])
+            : true,
     ]);
 
     if (!$saved) {

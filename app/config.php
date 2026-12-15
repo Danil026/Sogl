@@ -116,6 +116,15 @@ if (!defined('B24_DEFAULT_AUDITOR_IDS')) {
             : []
     );
 }
+if (!defined('B24_DEFAULT_ACCOMPLICE_IDS')) {
+    $b24AccompliceEnv = getenv('B24_DEFAULT_ACCOMPLICE_IDS');
+    define(
+        'B24_DEFAULT_ACCOMPLICE_IDS',
+        $b24AccompliceEnv !== false && trim($b24AccompliceEnv) !== ''
+            ? array_values(array_filter(array_map('intval', explode(',', $b24AccompliceEnv))))
+            : []
+    );
+}
 
 /* ------------------------------------------------------------------
  * 5. Проверяющий по умолчанию
@@ -127,6 +136,12 @@ if (!defined('B24_DEFAULT_AUDITOR_IDS')) {
 if (!defined('B24_DEFAULT_APPROVER_ID')) {
     $b24ApproverEnv = getenv('B24_DEFAULT_APPROVER_ID');
     define('B24_DEFAULT_APPROVER_ID', $b24ApproverEnv !== false ? (int)$b24ApproverEnv : 0);
+}
+if (!defined('B24_DEFAULT_EXECUTOR_SELF')) {
+    define('B24_DEFAULT_EXECUTOR_SELF', true);
+}
+if (!defined('B24_DEFAULT_EXECUTOR_ID')) {
+    define('B24_DEFAULT_EXECUTOR_ID', 0);
 }
 
 /* Добавлять проверяющих наблюдателями в задачу (чтобы видели её без админ-прав). */
@@ -335,6 +350,15 @@ if (!defined('B24_TASK_TAG')) {
 if (!defined('B24_TASK_RESULT_TEXT')) {
     define('B24_TASK_RESULT_TEXT', 'Договор согласован, файл во вложении.');
 }
+if (!defined('B24_DESCRIPTION_TEMPLATE_DEFAULT')) {
+    define(
+        'B24_DESCRIPTION_TEMPLATE_DEFAULT',
+        "Добрый день, коллеги!\nПрошу согласовать, договор.\nФайл договора во вложении!"
+    );
+}
+if (!defined('B24_SHOW_EXPAND_BUTTON')) {
+    define('B24_SHOW_EXPAND_BUTTON', true);
+}
 if (!defined('B24_SCAN_FOLDER_ID')) {
     $b24ScanFolderEnv = getenv('B24_SCAN_FOLDER_ID');
     define('B24_SCAN_FOLDER_ID', $b24ScanFolderEnv !== false ? (int)$b24ScanFolderEnv : 0);
@@ -363,7 +387,7 @@ if (!defined('B24_DRAFT_EXTENSIONS')) {
     ]);
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '6.5');
+    define('B24_APP_VERSION', '7.5');
 }
 
 /* ------------------------------------------------------------------
