@@ -232,10 +232,14 @@ function b24_action_contract_details(): void
         b24_json(['error' => 'Нет доступа к этому договору.'], 403);
     }
     $number = (int)($contract['number'] ?? 0);
+    $usersById = [];
+    foreach (b24_all_users($ctx, true) as $user) {
+        $usersById[(int)($user['ID'] ?? 0)] = $user;
+    }
     b24_json([
         'success' => true,
         'title'   => 'Согласование' . ($number > 0 ? ' №' . $number : ''),
-        'html'    => b24_contract_details_html($contract, $viewerId, $isAdmin),
+        'html'    => b24_contract_details_html($contract, $viewerId, $isAdmin, $usersById),
     ]);
 }
 

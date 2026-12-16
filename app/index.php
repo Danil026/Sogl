@@ -547,8 +547,8 @@ header('Cache-Control: no-store');
         .modal__box{background:#fff;border-radius:14px;padding:22px 24px;max-width:460px;width:100%;
             box-shadow:0 20px 50px rgba(16,24,40,.25)}
         .modal__box h3{margin:0 0 6px;font-size:1.05rem}
-        .modal__box--details{max-width:860px}
-        .details-list{display:flex;flex-direction:column;gap:8px;max-height:60vh;overflow:auto;padding-right:4px}
+        .modal__box--details{max-width:1100px;width:96vw}
+        .details-list{display:flex;flex-direction:column;gap:8px;max-height:68vh;overflow:auto;padding-right:4px}
         .detail-row{display:grid;grid-template-columns:180px 1fr;gap:12px;font-size:.86rem}
         .detail-label{color:#6b7280}
         .detail-value{overflow-wrap:anywhere}

@@ -221,9 +221,13 @@ function b24_contract_notify_rejected(array &$ctx, array $contract): void
     $company = (string)($contract['company'] ?? '') ?: 'договор';
     $number = (int)($contract['number'] ?? 0);
     $reason = trim((string)($contract['reject_reason'] ?? ''));
-    $message = 'Договор «' . $company . '»'
+    $actor = trim((string)($ctx['user_name'] ?? ''));
+    if ($actor === '') {
+        $actor = 'Проверяющий';
+    }
+    $message = $actor . ' вернул договор «' . $company . '»'
         . ($number > 0 ? ' (согласование №' . $number . ')' : '')
-        . ' возвращён на доработку.'
+        . ' на доработку.'
         . ($reason !== '' ? "\nПричина: " . $reason . '.' : '')
         . "\n\n"
         . b24_contract_notification_links($contract);
@@ -1808,7 +1812,7 @@ function b24_contract_rows_html(array $contracts, int $viewerId, bool $isAdmin):
     return $html;
 }
 
-function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin): string
+function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin, array $usersById = []): string
 {
     $id = (string)($contract['id'] ?? '');
     $status = (string)($contract['status'] ?? 'discussion');
@@ -1876,13 +1880,29 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
     $html .= '</div>';
 
     if ($history) {
+        $historyLabels = [
+            'created'       => 'создал договор',
+            'confirmed'     => 'приложил скан',
+            'resubmitted'   => 'отправил повторно',
+            'stage_approved' => 'согласовал стадию',
+            'approved'      => 'согласовал договор',
+            'rejected'      => 'вернул на доработку',
+            'archived'      => 'отправил в архив',
+            'restored'      => 'вернул из архива',
+        ];
         $html .= '<h4 class="detail-history-title">История</h4><div class="detail-history">';
         foreach ($history as $item) {
             $at = (string)($item['at'] ?? '');
             $action = (string)($item['action'] ?? '');
             $note = (string)($item['note'] ?? '');
+            $by = (int)($item['by'] ?? 0);
+            $actor = isset($usersById[$by])
+                ? b24_user_name($usersById[$by])
+                : ($by > 0 ? 'Сотрудник №' . $by : '');
+            $label = $historyLabels[$action] ?? $action;
             $html .= '<div><span class="muted">' . b24_h($at) . '</span> — '
-                . b24_h($action) . ($note !== '' ? ': ' . b24_h($note) : '') . '</div>';
+                . b24_h($actor) . ($actor !== '' ? ' ' : '') . b24_h($label)
+                . ($note !== '' ? ': ' . b24_h($note) : '') . '</div>';
         }
         $html .= '</div>';
     }
@@ -1954,25 +1974,6 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $actions = [];
     $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="details" data-id="'
         . b24_h($id) . '">Перейти к согласованию</button>';
-
-    if (b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
-        $resubmit = $status === 'rejected';
-        if ($resubmit) {
-            $confirmLabel = 'Отправить на согласование повторно';
-        } else {
-            $confirmLabel = (int)($contract['initiator_id'] ?? 0) === $viewerId
-                ? 'Подтвердить согласование'
-                : 'Приложить скан';
-        }
-        $actions[] = '<button type="button" class="btn-small btn-confirm" data-action="'
-            . ($resubmit ? 'resubmit' : 'confirm') . '" data-id="' . b24_h($id) . '">'
-            . $confirmLabel . '</button>';
-    }
-
-    if (b24_contract_can_approve($contract, $viewerId)) {
-        $actions[] = '<button type="button" class="btn-small btn-ok" data-action="approve" data-id="' . b24_h($id) . '">Всё верно</button>';
-        $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="reject" data-id="' . b24_h($id) . '">Вернуть</button>';
-    }
 
     $extraActions = [];
     if (b24_contract_can_archive($contract, $viewerId, $isAdmin)) {
