@@ -173,6 +173,21 @@ function b24_contract_task_url(array $contract): string
     return '';
 }
 
+function b24_crm_company_url(int $companyId): string
+{
+    if ($companyId <= 0) {
+        return '';
+    }
+    $portal = b24_portal();
+    $endpoint = is_array($portal) ? (string)($portal['client_endpoint'] ?? '') : '';
+    $scheme = stripos($endpoint, 'http://') === 0 ? 'http' : 'https';
+    $domain = b24_ctx_domain([]);
+    if ($domain === '') {
+        return '';
+    }
+    return $scheme . '://' . $domain . '/crm/company/details/' . $companyId . '/';
+}
+
 function b24_contract_notification_links(array $contract): string
 {
     $settings = b24_settings();
@@ -398,6 +413,16 @@ function b24_contract_from_element(array $element): ?array
         $contract['id'] = (string)$elementId;
     }
 
+    // Компания берётся из отдельных колонок реестра, а не только из JSON.
+    $registryCompany = $read('company_text');
+    if ($registryCompany !== '') {
+        $contract['company'] = $registryCompany;
+    }
+    $registryCompanyId = b24_registry_crm_id($read('company_crm'));
+    if ($registryCompanyId > 0) {
+        $contract['company_id'] = $registryCompanyId;
+    }
+
     return $contract;
 }
 
@@ -511,6 +536,18 @@ function b24_registry_url(string $domain, int $protocol = 1): string
 /**
  * Значения полей элемента списка по данным договора.
  */
+function b24_registry_crm_id($value): int
+{
+    $text = b24_registry_value($value);
+    if (preg_match('~CO_(\d+)~i', $text, $match)) {
+        return (int)$match[1];
+    }
+    if (preg_match('~(?:^|[,\s])(\d+)(?:$|[,\s])~', $text, $match)) {
+        return (int)$match[1];
+    }
+    return 0;
+}
+
 function b24_registry_crm_value(int $companyId, string $mode = '')
 {
     $mode = $mode !== '' ? $mode : (string)B24_REGISTRY_CRM_MODE;
@@ -767,8 +804,9 @@ function b24_registry_patch_from_element(array $contract, array $element): array
     }
 
     $companyCrm = $read('company_crm');
-    if (preg_match('~^CO_(\d+)$~', $companyCrm, $match)) {
-        $patch['company_id'] = (int)$match[1];
+    $companyCrmId = b24_registry_crm_id($companyCrm);
+    if ($companyCrmId > 0) {
+        $patch['company_id'] = $companyCrmId;
     }
 
     $typeLabel = $read('document_type');
@@ -1623,6 +1661,16 @@ function b24_contract_approve(array &$ctx, string $contractId): array
 
     b24_log('contract: подтверждён полностью', ['id' => $contract['id'], 'by' => $viewerId]);
     b24_contract_notify_closed($ctx, $contract);
+    if ((int)($contract['company_id'] ?? 0) > 0) {
+        $approvedAt = strtotime((string)($contract['approved_at'] ?? 'now')) ?: time();
+        b24_add_crm_company_comment(
+            $ctx,
+            (int)$contract['company_id'],
+            'Договор согласован, файл во вложении (дата согласования: '
+                . date('d.m.Y', $approvedAt) . ').',
+            (int)($contract['final_file_id'] ?? 0)
+        );
+    }
 
     return ['contract' => $contract, 'finished' => true];
 }
@@ -1841,6 +1889,7 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
     $company = !empty($contract['no_company']) || (string)($contract['company'] ?? '') === ''
         ? 'Без компании'
         : (string)$contract['company'];
+    $companyUrl = b24_crm_company_url((int)($contract['company_id'] ?? 0));
     $number = (int)($contract['number'] ?? 0);
     $taskId = (int)($contract['task_id'] ?? 0);
     $taskLink = (string)($contract['task_link'] ?? '');
@@ -1873,7 +1922,9 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
         'Номер согласования' => $number > 0 ? '№' . $number : '—',
         'Статус' => '<span class="status status--' . b24_h(b24_status_class($status)) . '">'
             . b24_h(b24_status_label($status)) . '</span>',
-        'Компания' => b24_h($company),
+        'Компания' => $companyUrl !== ''
+            ? '<a href="' . b24_h($companyUrl) . '" target="_blank" rel="noopener">' . b24_h($company) . '</a>'
+            : b24_h($company),
         'Тип документа' => b24_h((string)($contract['document_type_label'] ?? '—')),
         'Инициатор' => b24_h((string)($contract['initiator_name'] ?? '—')),
         'Исполнитель' => b24_h((string)($contract['responsible_name'] ?? '—')),
@@ -1958,6 +2009,7 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $company = !empty($contract['no_company']) || (string)($contract['company'] ?? '') === ''
         ? 'Без компании'
         : (string)$contract['company'];
+    $companyUrl = b24_crm_company_url((int)($contract['company_id'] ?? 0));
 
     $auditors = implode(', ', array_map('strval', (array)($contract['auditor_names'] ?? [])));
     if ($auditors === '') {
@@ -2047,7 +2099,10 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
         . ((int)($contract['number'] ?? 0) > 0
             ? '<div class="muted small">Согласование №' . (int)$contract['number'] . '</div>'
             : '')
-        . '<strong>' . b24_h($company) . '</strong>'
+        . ($companyUrl !== ''
+            ? '<a class="row-link" href="' . b24_h($companyUrl) . '" target="_blank" rel="noopener"><strong>'
+                . b24_h($company) . '</strong></a>'
+            : '<strong>' . b24_h($company) . '</strong>')
         . (!empty($contract['document_type_label'])
             ? '<div class="muted small">' . b24_h((string)$contract['document_type_label']) . '</div>'
             : '')

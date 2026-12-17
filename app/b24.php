@@ -2303,6 +2303,29 @@ function b24_notify_user(array &$ctx, int $userId, string $message): void
     }
 }
 
+function b24_add_crm_company_comment(array &$ctx, int $companyId, string $text, int $fileId = 0): void
+{
+    if ($companyId <= 0 || trim($text) === '') {
+        return;
+    }
+    $fields = [
+        'ENTITY_TYPE' => 'COMPANY',
+        'ENTITY_ID'   => $companyId,
+        'COMMENT'     => $text,
+    ];
+    if ($fileId > 0) {
+        $fields['FILES'] = [$fileId];
+    }
+    $res = b24_user_or_service_call($ctx, 'crm.timeline.comment.add', ['fields' => $fields]);
+    if (isset($res['error'])) {
+        b24_log('crm.timeline.comment.add: ошибка', [
+            'company' => $companyId,
+            'error'   => (string)$res['error'],
+            'desc'    => b24_clean($res['error_description'] ?? ''),
+        ]);
+    }
+}
+
 /**
  * Итоговое сообщение в задачу: текст + подписанный файл.
  * Без результатов и без дублей: либо сообщение чата с файлом,
