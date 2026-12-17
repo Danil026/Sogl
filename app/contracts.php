@@ -234,6 +234,27 @@ function b24_contract_notify_rejected(array &$ctx, array $contract): void
     b24_notify_user($ctx, $initiatorId, $message);
 }
 
+function b24_contract_notify_closed(array &$ctx, array $contract): void
+{
+    $initiatorId = (int)($contract['initiator_id'] ?? 0);
+    if ($initiatorId <= 0) {
+        return;
+    }
+    $company = (string)($contract['company'] ?? '') ?: 'договор';
+    $number = (int)($contract['number'] ?? 0);
+    $taskId = (int)($contract['task_id'] ?? 0);
+    $taskUrl = b24_contract_task_url($contract);
+    $message = 'Договор «' . $company . '»'
+        . ($number > 0 ? ' (согласование №' . $number . ')' : '')
+        . ' согласован.'
+        . ($taskId > 0 ? ' Задача №' . $taskId . ' закрыта.' : '')
+        . "\n\n"
+        . (($taskUrl !== '' && $taskId > 0)
+            ? 'В [url=' . $taskUrl . ']задаче №' . $taskId . '[/url] можно ознакомиться с историей согласований.'
+            : 'Историю согласований можно посмотреть в задаче.');
+    b24_notify_user($ctx, $initiatorId, $message);
+}
+
 function b24_contract_approvers_text(array $contract): string
 {
     $parts = [];
@@ -1601,6 +1622,7 @@ function b24_contract_approve(array &$ctx, string $contractId): array
     b24_contract_save($contract);
 
     b24_log('contract: подтверждён полностью', ['id' => $contract['id'], 'by' => $viewerId]);
+    b24_contract_notify_closed($ctx, $contract);
 
     return ['contract' => $contract, 'finished' => true];
 }
@@ -1918,7 +1940,7 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
     }
     if (b24_contract_can_approve($contract, $viewerId)) {
         $detailActions[] = '<button type="button" class="btn-small btn-ok" data-action="approve" data-id="'
-            . b24_h($id) . '">Всё верно</button>';
+            . b24_h($id) . '">Согласовать</button>';
         $detailActions[] = '<button type="button" class="btn-small btn-ghost" data-action="reject" data-id="'
             . b24_h($id) . '">Вернуть</button>';
     }
@@ -1972,8 +1994,18 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
     $statusTitle = $titleParts ? ' title="' . b24_h(implode('. ', $titleParts)) . '"' : '';
 
     $actions = [];
-    $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="details" data-id="'
-        . b24_h($id) . '">Перейти к согласованию</button>';
+    $isInitiator = (int)($contract['initiator_id'] ?? 0) === $viewerId;
+    if ($status === 'approved') {
+        $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="details" data-id="'
+            . b24_h($id) . '">Согласовано, посмотреть историю</button>';
+    } elseif ($isInitiator && b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
+        $action = $status === 'rejected' ? 'resubmit' : 'confirm';
+        $actions[] = '<button type="button" class="btn-small btn-danger" data-action="' . $action
+            . '" data-id="' . b24_h($id) . '">Прикрепить скан договора</button>';
+    } else {
+        $actions[] = '<button type="button" class="btn-small btn-danger" data-action="details" data-id="'
+            . b24_h($id) . '">Перейти к согласованию</button>';
+    }
 
     $extraActions = [];
     if (b24_contract_can_archive($contract, $viewerId, $isAdmin)) {

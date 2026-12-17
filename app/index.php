@@ -429,6 +429,8 @@ header('Cache-Control: no-store');
         .btn-small.btn-ok:hover{background:#178040}
         .btn-small.btn-ghost{background:#eef1f6;color:#374151}
         .btn-small.btn-ghost:hover{background:#e3e7ef}
+        .btn-small.btn-danger{background:#d92d20;color:#fff}
+        .btn-small.btn-danger:hover{background:#b42318}
         .btn-ghost{background:#eef1f6;color:#2e5bff;border:0;padding:9px 18px;border-radius:8px;cursor:pointer;font-size:.9rem}
         .link{color:#2e5bff;text-decoration:none;font-size:.85rem}
         .link:hover{text-decoration:underline}
@@ -529,7 +531,9 @@ header('Cache-Control: no-store');
         .status--ok{background:#e6f7e6;color:#1d6b1d}
         .status--bad{background:#fde8e8;color:#a12626}
         .row-actions{display:flex;flex-direction:column;gap:5px;align-items:flex-start}
-        .btn-confirm{margin-top:6px;box-shadow:0 0 0 3px rgba(46,91,255,.12)}
+        .btn-confirm{margin-top:6px;box-shadow:0 0 0 3px rgba(217,45,32,.12)}
+        .btn-small.btn-confirm{background:#d92d20;color:#fff}
+        .btn-small.btn-confirm:hover{background:#b42318}
         .banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#e6f7e6;
             border:1px solid #b8e0b8;color:#1d6b1d;border-radius:10px;padding:11px 14px;
             margin:0 0 16px;font-size:.9rem}
@@ -857,7 +861,7 @@ header('Cache-Control: no-store');
             <div class="card">
                 <h2>Кто может согласовывать как администратор</h2>
                 <p class="muted small" style="margin:0 0 10px">
-                    Эти сотрудники могут нажать «Всё верно» на любом договоре вне своей стадии.
+                    Эти сотрудники могут нажать «Согласовать» на любом договоре вне своей стадии.
                     Администраторы приложения сами по себе такого права не имеют.
                 </p>
                 <?= b24_people_picker('approve-as-admin', $users, $approveAdminPreselect, [
@@ -1003,7 +1007,7 @@ header('Cache-Control: no-store');
             <div class="card">
                 <h2>Проверяющие по умолчанию</h2>
                 <p class="muted small" style="margin:0 0 10px">
-                    Кто подтверждает «Всё верно», если для сотрудника не назначен персональный проверяющий.
+                    Кто согласовывает, если для сотрудника не назначен персональный проверяющий.
                     Можно указать несколько проверяющих и стадии 1–3.
                 </p>
                 <div id="defaultApproverRows">
