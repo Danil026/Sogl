@@ -291,6 +291,44 @@ function b24_http(string $url, ?array $jsonPayload = null, int $timeout = 30): a
     return ['ok' => $status >= 200 && $status < 300, 'status' => $status, 'json' => $json, 'error' => null];
 }
 
+function b24_http_get(string $url, int $timeout = 30): array
+{
+    $ch = curl_init($url);
+    if ($ch === false) {
+        return ['ok' => false, 'status' => 0, 'body' => '', 'error' => 'cURL не инициализируется'];
+    }
+    $options = [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT        => $timeout,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_SSL_VERIFYPEER => (bool)B24_SSL_VERIFY,
+        CURLOPT_SSL_VERIFYHOST => B24_SSL_VERIFY ? 2 : 0,
+        CURLOPT_USERAGENT      => 'B24ContractApp/2.0',
+        CURLOPT_ENCODING       => '',
+        CURLOPT_HTTPHEADER     => ['Accept: */*', 'Expect:'],
+    ];
+    $connectTo = (string)($GLOBALS['b24_connect_to'] ?? (defined('B24_PORTAL_CONNECT_TO') ? B24_PORTAL_CONNECT_TO : ''));
+    if ($connectTo !== '') {
+        $parts = explode(':', $connectTo);
+        $targetHost = (string)($parts[0] ?? '');
+        if ($targetHost !== ''
+            && preg_match('~^https?://' . preg_quote($targetHost, '~') . '(?=[:/])~i', $url)) {
+            $options[CURLOPT_CONNECT_TO] = [$connectTo];
+        }
+    }
+    curl_setopt_array($ch, $options);
+    $body = curl_exec($ch);
+    $errno = curl_errno($ch);
+    $error = $errno ? curl_error($ch) : '';
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($body === false || $errno !== 0) {
+        return ['ok' => false, 'status' => 0, 'body' => '', 'error' => $error ?: 'cURL error ' . $errno];
+    }
+    return ['ok' => $status >= 200 && $status < 300, 'status' => $status, 'body' => (string)$body, 'error' => null];
+}
+
 /* ==================================================================
  * Домен и endpoint
  * ================================================================== */
@@ -2303,7 +2341,47 @@ function b24_notify_user(array &$ctx, int $userId, string $message): void
     }
 }
 
-function b24_add_crm_company_comment(array &$ctx, int $companyId, string $text, int $fileId = 0): void
+function b24_download_disk_file(array &$ctx, int $fileId): ?string
+{
+    if ($fileId <= 0) {
+        return null;
+    }
+    $meta = b24_user_or_service_call($ctx, 'disk.file.get', ['id' => $fileId]);
+    if (isset($meta['error'])) {
+        b24_log('disk.file.get: ошибка', [
+            'file'  => $fileId,
+            'error' => (string)$meta['error'],
+            'desc'  => b24_clean($meta['error_description'] ?? ''),
+        ]);
+        return null;
+    }
+    $url = (string)($meta['result']['DOWNLOAD_URL'] ?? '');
+    if ($url === '') {
+        return null;
+    }
+    if (strpos($url, 'http://') !== 0 && strpos($url, 'https://') !== 0) {
+        $portal = b24_portal();
+        $endpoint = is_array($portal) ? (string)($portal['client_endpoint'] ?? '') : '';
+        $scheme = stripos($endpoint, 'http://') === 0 ? 'http' : 'https';
+        $domain = b24_ctx_domain($ctx);
+        if ($domain === '') {
+            return null;
+        }
+        $url = $scheme . '://' . $domain . ($url[0] === '/' ? '' : '/') . $url;
+    }
+    $download = b24_http_get($url);
+    if (!$download['ok'] || $download['body'] === '') {
+        b24_log('disk.file download: ошибка', [
+            'file'   => $fileId,
+            'status' => (int)$download['status'],
+            'error'  => (string)($download['error'] ?? ''),
+        ]);
+        return null;
+    }
+    return (string)$download['body'];
+}
+
+function b24_add_crm_company_comment(array &$ctx, int $companyId, string $text, int $fileId = 0, string $fileName = ''): void
 {
     if ($companyId <= 0 || trim($text) === '') {
         return;
@@ -2314,7 +2392,13 @@ function b24_add_crm_company_comment(array &$ctx, int $companyId, string $text, 
         'COMMENT'     => $text,
     ];
     if ($fileId > 0) {
-        $fields['FILES'] = [$fileId];
+        $content = b24_download_disk_file($ctx, $fileId);
+        if ($content !== null) {
+            $fields['FILES'] = [[$fileName !== '' ? $fileName : 'dogovor.pdf', base64_encode($content)]];
+        } else {
+            // Старый формат ссылки на файл Диска, если скачать содержимое не удалось.
+            $fields['FILES'] = ['n' . $fileId];
+        }
     }
     $res = b24_user_or_service_call($ctx, 'crm.timeline.comment.add', ['fields' => $fields]);
     if (isset($res['error'])) {

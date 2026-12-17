@@ -393,7 +393,7 @@ if (!defined('B24_DRAFT_EXTENSIONS')) {
     ]);
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '8.6');
+    define('B24_APP_VERSION', '8.7');
 }
 
 /* ------------------------------------------------------------------

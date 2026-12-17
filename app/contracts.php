@@ -1668,7 +1668,8 @@ function b24_contract_approve(array &$ctx, string $contractId): array
             (int)$contract['company_id'],
             'Договор согласован, файл во вложении (дата согласования: '
                 . date('d.m.Y', $approvedAt) . ').',
-            (int)($contract['final_file_id'] ?? 0)
+            (int)($contract['final_file_id'] ?? 0),
+            b24_final_file_name((string)($contract['scan_name'] ?? 'dogovor.pdf'))
         );
     }
 
