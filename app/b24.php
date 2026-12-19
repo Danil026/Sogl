@@ -2381,24 +2381,38 @@ function b24_download_disk_file(array &$ctx, int $fileId): ?string
     return (string)$download['body'];
 }
 
-function b24_add_crm_company_comment(array &$ctx, int $companyId, string $text, int $fileId = 0, string $fileName = ''): void
+function b24_add_crm_company_comment(array &$ctx, int $companyId, string $text, $files = [], string $fileName = ''): void
 {
     if ($companyId <= 0 || trim($text) === '') {
         return;
+    }
+    if (!is_array($files)) {
+        $files = (int)$files > 0
+            ? [['id' => (int)$files, 'name' => $fileName]]
+            : [];
     }
     $fields = [
         'ENTITY_TYPE' => 'COMPANY',
         'ENTITY_ID'   => $companyId,
         'COMMENT'     => $text,
     ];
-    if ($fileId > 0) {
-        $content = b24_download_disk_file($ctx, $fileId);
+    $attachments = [];
+    foreach ($files as $file) {
+        $id = is_array($file) ? (int)($file['id'] ?? 0) : (int)$file;
+        $name = is_array($file) ? (string)($file['name'] ?? '') : '';
+        if ($id <= 0) {
+            continue;
+        }
+        $content = b24_download_disk_file($ctx, $id);
         if ($content !== null) {
-            $fields['FILES'] = [[$fileName !== '' ? $fileName : 'dogovor.pdf', base64_encode($content)]];
+            $attachments[] = [$name !== '' ? $name : ('file-' . $id . '.pdf'), base64_encode($content)];
         } else {
             // Старый формат ссылки на файл Диска, если скачать содержимое не удалось.
-            $fields['FILES'] = ['n' . $fileId];
+            $attachments[] = 'n' . $id;
         }
+    }
+    if ($attachments) {
+        $fields['FILES'] = $attachments;
     }
     $res = b24_user_or_service_call($ctx, 'crm.timeline.comment.add', ['fields' => $fields]);
     if (isset($res['error'])) {

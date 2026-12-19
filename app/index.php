@@ -1136,15 +1136,15 @@ header('Cache-Control: no-store');
 
 <div class="modal" id="scanModal">
     <div class="modal__box">
-        <h3 id="scanModalTitle">Приложить скан договора</h3>
+        <h3 id="scanModalTitle">Прикрепить версию на подписание</h3>
         <p class="muted small" style="margin:0 0 12px" id="scanModalHint">
-            PDF, JPG или PNG до <?= (int)B24_SCAN_MAX_MB ?> МБ. К задаче скан попадёт
-            только после полного согласования — с суффиксом «_согласован».
+            DOC, DOCX, RTF, ODT, PDF, XLS, XLSX, TXT до <?= (int)B24_VERSION_MAX_MB ?> МБ.
+            Файл попадёт в задачу с сообщением «Версия на подписание».
         </p>
-        <input type="file" id="scanFile" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png">
+        <input type="file" id="scanFile" accept=".doc,.docx,.rtf,.odt,.pdf,.xls,.xlsx,.txt">
         <div class="modal__actions">
             <button type="button" class="btn-small btn-ghost" id="scanCancel">Отмена</button>
-            <button type="button" class="btn-small" id="scanSubmit">Отправить на проверку</button>
+            <button type="button" class="btn-small btn-danger" id="scanSubmit">Отправить на проверку</button>
         </div>
         <div id="scanMsg" class="msg"></div>
     </div>
@@ -1170,6 +1170,8 @@ header('Cache-Control: no-store');
         draftMaxMb: <?= (int)$draftMaxMb ?>,
         scanMaxMb: <?= (int)B24_SCAN_MAX_MB ?>,
         scanExtensions: <?= json_encode(b24_parse_extensions(B24_SCAN_EXTENSIONS), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
+        versionMaxMb: <?= (int)B24_VERSION_MAX_MB ?>,
+        versionExtensions: <?= json_encode(b24_parse_extensions(B24_VERSION_EXTENSIONS), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
         draftDefaultExtensions: <?= json_encode($draftDefaultExtensionsText, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
         defaultDocumentTypes: <?= json_encode(b24_normalize_document_types(B24_DOCUMENT_TYPES), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
         defaultDescriptionTemplate: <?= json_encode(B24_DESCRIPTION_TEMPLATE_DEFAULT, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>,
@@ -1222,6 +1224,7 @@ header('Cache-Control: no-store');
     var confirmId = null;
     var confirmReplace = false;
     var confirmResubmit = false;
+    var confirmSigned = false;
 
     function esc(value) {
         return String(value === null || value === undefined ? '' : value)
@@ -2508,16 +2511,26 @@ header('Cache-Control: no-store');
         }
         closeContractModal();
 
-        if (action === 'confirm' || action === 'resubmit') {
+        if (action === 'confirm' || action === 'resubmit' || action === 'signed' || action === 'resubmit_signed') {
             confirmId = id;
             confirmReplace = false;
-            confirmResubmit = action === 'resubmit';
-            document.getElementById('scanModalTitle').textContent = confirmResubmit
-                ? 'Отправить на согласование повторно'
-                : 'Приложить скан договора';
-            document.getElementById('scanModalHint').textContent = confirmResubmit
-                ? 'Можно оставить текущий скан или выбрать новый файл. После отправки проверка начнётся с первой стадии.'
-                : 'PDF, JPG или PNG до ' + APP.scanMaxMb + ' МБ. К задаче скан попадёт только после полного согласования — с суффиксом «_согласован».';
+            confirmResubmit = action === 'resubmit' || action === 'resubmit_signed';
+            confirmSigned = action === 'signed' || action === 'resubmit_signed';
+            var versionList = (APP.versionExtensions || []).join(', ').toUpperCase();
+            var accept = confirmSigned
+                ? '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png'
+                : (APP.versionExtensions || []).map(function (ext) { return '.' + ext; }).join(',');
+            document.getElementById('scanFile').setAttribute('accept', accept);
+            document.getElementById('scanModalTitle').textContent = confirmSigned
+                ? (confirmResubmit ? 'Заменить подписанную версию' : 'Прикрепить подписанную версию')
+                : (confirmResubmit ? 'Заменить версию на подписание' : 'Прикрепить версию на подписание');
+            document.getElementById('scanModalHint').textContent = confirmSigned
+                ? (confirmResubmit
+                    ? 'Можно оставить текущую подписанную версию или выбрать новый файл. После отправки проверка начнётся с первой стадии.'
+                    : 'PDF, JPG или PNG до ' + APP.scanMaxMb + ' МБ. Файл попадёт в задачу с сообщением «Подписанная версия».')
+                : (confirmResubmit
+                    ? 'Можно оставить текущую версию или выбрать новый файл. После отправки проверка начнётся с первой стадии.'
+                    : versionList + ' до ' + APP.versionMaxMb + ' МБ. Файл попадёт в задачу с сообщением «Версия на подписание».');
             document.getElementById('scanSubmit').textContent = confirmResubmit
                 ? 'Отправить повторно'
                 : 'Отправить на проверку';
@@ -2528,7 +2541,7 @@ header('Cache-Control: no-store');
         }
 
         if (action === 'approve') {
-            if (!window.confirm('Подтвердить договор? Задача будет закрыта.')) {
+            if (!window.confirm('Согласовать?')) {
                 return;
             }
             postAction('approve_contract', {contract_id: id})
@@ -2538,8 +2551,12 @@ header('Cache-Control: no-store');
                     }
                     if (data.warning) {
                         toast(data.warning, true);
+                    } else if (data.awaiting_signature) {
+                        toast('Версия согласована. Инициатору нужно приложить подписанную версию');
+                    } else if (data.finished) {
+                        toast('Договор согласован, задача закрыта');
                     } else {
-                        toast('Договор согласован');
+                        toast('Стадия согласована');
                     }
                     refreshContracts();
                 })
@@ -2644,28 +2661,35 @@ header('Cache-Control: no-store');
         var fileInput = document.getElementById('scanFile');
         var scanFile = fileInput.files && fileInput.files.length ? fileInput.files[0] : null;
         if (!scanFile && !confirmResubmit) {
-            showMsg('scanMsg', 'Выберите файл скана.', 'err');
+            showMsg('scanMsg', confirmSigned ? 'Выберите файл подписанной версии.' : 'Выберите файл версии на подписание.', 'err');
             return;
         }
         if (scanFile) {
             var scanExt = (scanFile.name.split('.').pop() || '').toLowerCase();
-            if (APP.scanExtensions.indexOf(scanExt) === -1) {
-                showMsg('scanMsg', 'Формат скана не разрешён. Можно PDF, JPG или PNG.', 'err');
+            var allowedExt = confirmSigned ? APP.scanExtensions : APP.versionExtensions;
+            var maxMb = confirmSigned ? APP.scanMaxMb : APP.versionMaxMb;
+            if (allowedExt.indexOf(scanExt) === -1) {
+                showMsg('scanMsg', confirmSigned
+                    ? 'Формат подписанной версии не разрешён. Можно PDF, JPG или PNG.'
+                    : 'Формат версии не разрешён.', 'err');
                 return;
             }
-            if (scanFile.size > APP.scanMaxMb * 1024 * 1024) {
-                showMsg('scanMsg', 'Файл больше ' + APP.scanMaxMb + ' МБ.', 'err');
+            if (scanFile.size > maxMb * 1024 * 1024) {
+                showMsg('scanMsg', 'Файл больше ' + maxMb + ' МБ.', 'err');
                 return;
             }
         }
         if (!confirmId) {
             return;
         }
-        if (!window.confirm(confirmResubmit
-            ? (scanFile
-                ? 'Заменить скан и отправить договор на согласование повторно?'
-                : 'Отправить договор на согласование повторно с текущим сканом?')
-            : 'Приложить скан и отправить договор на проверку?')) {
+        var confirmText = confirmSigned
+            ? (confirmResubmit
+                ? (scanFile ? 'Заменить подписанную версию и отправить повторно?' : 'Отправить подписанную версию повторно без замены?')
+                : 'Приложить подписанную версию и отправить на проверку?')
+            : (confirmResubmit
+                ? (scanFile ? 'Заменить версию на подписание и отправить повторно?' : 'Отправить версию повторно без замены?')
+                : 'Приложить версию на подписание и отправить на проверку?');
+        if (!window.confirm(confirmText)) {
             return;
         }
 
@@ -2677,6 +2701,7 @@ header('Cache-Control: no-store');
         body.append('action', 'confirm_contract');
         body.append('page_token', APP.pageToken);
         body.append('contract_id', confirmId);
+        body.append('phase', confirmSigned ? 'signed' : 'version');
         if (scanFile) {
             body.append('scan', scanFile);
         }
@@ -2698,13 +2723,16 @@ header('Cache-Control: no-store');
                 if (data.warning) {
                     toast(data.warning, true);
                 } else if (confirmResubmit) {
-                    toast(scanFile
-                        ? 'Скан заменён, договор снова на согласовании'
-                        : 'Договор отправлен на согласование повторно');
+                    toast(confirmSigned
+                        ? (scanFile ? 'Подписанная версия заменена, договор снова на проверке' : 'Подписанная версия отправлена повторно')
+                        : (scanFile ? 'Версия заменена, договор снова на проверке' : 'Версия отправлена повторно'));
                 } else {
-                    toast('Скан приложен, договор у проверяющего');
+                    toast(confirmSigned
+                        ? 'Подписанная версия приложена, договор у проверяющего'
+                        : 'Версия на подписание приложена, договор у проверяющего');
                 }
                 confirmResubmit = false;
+                confirmSigned = false;
                 refreshContracts();
             })
             .catch(function (error) {

@@ -346,6 +346,14 @@ if (!defined('B24_SCAN_MAX_MB')) {
 if (!defined('B24_SCAN_EXTENSIONS')) {
     define('B24_SCAN_EXTENSIONS', ['pdf', 'jpg', 'jpeg', 'png']);
 }
+if (!defined('B24_VERSION_MAX_MB')) {
+    define('B24_VERSION_MAX_MB', 20); // версия на подписание (Word и др.)
+}
+if (!defined('B24_VERSION_EXTENSIONS')) {
+    define('B24_VERSION_EXTENSIONS', [
+        'doc', 'docx', 'rtf', 'odt', 'pdf', 'xls', 'xlsx', 'txt',
+    ]);
+}
 if (!defined('B24_TASK_TAG')) {
     define('B24_TASK_TAG', 'Согласование договора');
 }
@@ -393,7 +401,7 @@ if (!defined('B24_DRAFT_EXTENSIONS')) {
     ]);
 }
 if (!defined('B24_APP_VERSION')) {
-    define('B24_APP_VERSION', '8.7');
+    define('B24_APP_VERSION', '9.0');
 }
 
 /* ------------------------------------------------------------------

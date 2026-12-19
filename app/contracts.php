@@ -29,6 +29,7 @@ function b24_status_label(string $status): string
     $map = [
         'discussion' => 'Обсуждение',
         'on_review'  => 'На проверке',
+        'awaiting_signature' => 'Ожидает подписания',
         'approved'   => 'Согласовано',
         'rejected'   => 'Возвращено',
         'archived'   => 'Архив',
@@ -41,6 +42,7 @@ function b24_status_class(string $status): string
     $map = [
         'discussion' => 'wait',
         'on_review'  => 'review',
+        'awaiting_signature' => 'wait',
         'approved'   => 'ok',
         'rejected'   => 'bad',
         'archived'   => 'wait',
@@ -132,6 +134,33 @@ function b24_contract_stages(array $contract): array
     return $stages;
 }
 
+function b24_contract_phase(array $contract): string
+{
+    $phase = (string)($contract['file_phase'] ?? '');
+    if ($phase === 'version' || $phase === 'signed') {
+        return $phase;
+    }
+    return '';
+}
+
+function b24_contract_version_allowed(string $fileName): bool
+{
+    $ext = strtolower((string)pathinfo($fileName, PATHINFO_EXTENSION));
+    $allowed = array_map('strval', b24_parse_extensions(B24_VERSION_EXTENSIONS));
+    return $ext !== '' && in_array($ext, $allowed, true);
+}
+
+function b24_contract_app_url(string $filter = 'mine-approval'): string
+{
+    $settings = b24_settings();
+    $appUrl = trim((string)($settings['app_url'] ?? B24_APP_URL));
+    if ($appUrl === '') {
+        return '';
+    }
+    return $appUrl . (strpos($appUrl, '?') === false ? '?' : '&')
+        . 'tab=contracts&filter=' . rawurlencode($filter);
+}
+
 function b24_contract_current_stage(array $contract): int
 {
     $stages = b24_contract_stages($contract);
@@ -218,9 +247,17 @@ function b24_contract_notify_scan(array &$ctx, array $contract): void
     $company = (string)($contract['company'] ?? '') ?: 'договор';
     $initiator = (string)($contract['initiator_name'] ?? 'Инициатор');
     $number = (int)($contract['number'] ?? 0);
-    $message = $initiator . ' приложил скан договора «' . $company . '»'
+    $phase = b24_contract_phase($contract);
+    if ($phase === 'version') {
+        $subject = $initiator . ' приложил версию на подписание договора «' . $company . '»';
+    } elseif ($phase === 'signed') {
+        $subject = $initiator . ' приложил подписанную версию договора «' . $company . '»';
+    } else {
+        $subject = $initiator . ' приложил скан договора «' . $company . '»';
+    }
+    $message = $subject
         . ($number > 0 ? ' (согласование №' . $number . ')' : '') . '.'
-        . "\nТребуется согласование.\n\n"
+        . "\nТребуется проверка.\n\n"
         . b24_contract_notification_links($contract);
     foreach ($ids as $userId) {
         b24_notify_user($ctx, $userId, $message);
@@ -240,12 +277,41 @@ function b24_contract_notify_rejected(array &$ctx, array $contract): void
     if ($actor === '') {
         $actor = 'Проверяющий';
     }
-    $message = $actor . ' вернул договор «' . $company . '»'
+    $phase = b24_contract_phase($contract);
+    if ($phase === 'version') {
+        $object = 'версию на подписание договора';
+    } elseif ($phase === 'signed') {
+        $object = 'подписанную версию договора';
+    } else {
+        $object = 'договор';
+    }
+    $message = $actor . ' вернул ' . $object . ' «' . $company . '»'
         . ($number > 0 ? ' (согласование №' . $number . ')' : '')
         . ' на доработку.'
         . ($reason !== '' ? "\nПричина: " . $reason . '.' : '')
         . "\n\n"
         . b24_contract_notification_links($contract);
+    b24_notify_user($ctx, $initiatorId, $message);
+}
+
+function b24_contract_notify_version_approved(array &$ctx, array $contract): void
+{
+    $initiatorId = (int)($contract['initiator_id'] ?? 0);
+    if ($initiatorId <= 0) {
+        return;
+    }
+    $company = (string)($contract['company'] ?? '') ?: 'договор';
+    $number = (int)($contract['number'] ?? 0);
+    $taskId = (int)($contract['task_id'] ?? 0);
+    $taskUrl = b24_contract_task_url($contract);
+    $appUrl = b24_contract_app_url('mine-active');
+    $message = 'Версия договора «' . $company . '»'
+        . ($number > 0 ? ' (согласование №' . $number . ')' : '')
+        . ' согласована. Приложите подписанную версию'
+        . ($appUrl !== '' ? ' в [url=' . $appUrl . ']приложении[/url]' : ' в приложении') . '.'
+        . (($taskUrl !== '' && $taskId > 0)
+            ? "\nВ [url=" . $taskUrl . ']задаче №' . $taskId . '[/url] можно ознакомиться с историей согласований.'
+            : '');
     b24_notify_user($ctx, $initiatorId, $message);
 }
 
@@ -371,6 +437,7 @@ function b24_contract_from_element(array $element): ?array
         $statusMap = [
             'Обсуждение'  => 'discussion',
             'На проверке' => 'on_review',
+            'Ожидает подписания' => 'awaiting_signature',
             'Согласовано' => 'approved',
             'Возвращено'  => 'rejected',
             'Архив'       => 'archived',
@@ -664,10 +731,15 @@ function b24_registry_payload(array $contract): array
                 break;
 
             case 'contract_file':
-                $value = ((string)($contract['status'] ?? '') === 'approved'
-                    && (int)($contract['final_file_id'] ?? 0) > 0)
-                    ? 'n' . (int)$contract['final_file_id']
-                    : '';
+                $versionFileId = (int)($contract['version_file_id'] ?? 0);
+                if ($versionFileId > 0) {
+                    $value = 'n' . $versionFileId;
+                } elseif ((string)($contract['status'] ?? '') === 'approved'
+                    && (int)($contract['final_file_id'] ?? 0) > 0) {
+                    $value = 'n' . (int)$contract['final_file_id'];
+                } else {
+                    $value = '';
+                }
                 break;
 
             case 'draft_files':
@@ -821,6 +893,7 @@ function b24_registry_patch_from_element(array $contract, array $element): array
     $statusMap = [
         'Обсуждение'  => 'discussion',
         'На проверке' => 'on_review',
+        'Ожидает подписания' => 'awaiting_signature',
         'Согласовано' => 'approved',
         'Возвращено'  => 'rejected',
         'Архив'       => 'archived',
@@ -1436,7 +1509,7 @@ function b24_contract_create(array &$ctx, array $input, array $usersById, array 
  *
  * @return array{contract?:array, error?:string, warning?:string}
  */
-function b24_contract_confirm(array &$ctx, string $contractId, $file): array
+function b24_contract_confirm(array &$ctx, string $contractId, $file, string $phase = ''): array
 {
     $contract = b24_contract_get($contractId);
     if ($contract === null) {
@@ -1447,21 +1520,55 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
 
     if ((int)$contract['initiator_id'] !== $viewerId
         && !b24_can_upload_scan($viewerId)) {
-        return ['error' => 'Приложить скан может инициатор или сотрудник из списка «Кто может прикладывать скан».'];
+        return ['error' => 'Приложить файл может инициатор или сотрудник из списка «Кто может прикладывать скан».'];
     }
-    if (!in_array((string)$contract['status'], ['discussion', 'rejected'], true)) {
-        return ['error' => 'Скан уже приложен или договор завершён.'];
+    $status = (string)$contract['status'];
+    if (!in_array($status, ['discussion', 'rejected', 'awaiting_signature'], true)) {
+        return ['error' => 'Файл уже приложен или договор завершён.'];
     }
 
+    $phase = trim($phase);
+    if (!in_array($phase, ['version', 'signed'], true)) {
+        $phase = '';
+    }
+    $contractPhase = b24_contract_phase($contract);
+    $isLegacy = false;
+    if ($phase === '') {
+        if ($contractPhase !== '') {
+            $phase = $contractPhase;
+        } elseif ($status === 'awaiting_signature') {
+            $phase = 'signed';
+        } else {
+            // Старый сценарий: одно приложение скана и сразу финал.
+            $phase = 'signed';
+            $isLegacy = true;
+        }
+    }
+
+    if ($status === 'awaiting_signature' && $phase === 'version') {
+        return ['error' => 'Версия уже согласована, приложите подписанную версию.'];
+    }
+    if ($phase === 'signed' && !$isLegacy && $status === 'discussion'
+        && (int)($contract['version_file_id'] ?? 0) <= 0) {
+        return ['error' => 'Сначала приложите версию на подписание.'];
+    }
+
+    $isVersion = $phase === 'version';
+    $existingFileId = $isVersion
+        ? (int)($contract['version_file_id'] ?? 0)
+        : (int)($contract['scan_file_id'] ?? 0);
     $fileError = is_array($file) && isset($file['error'])
         ? (int)$file['error']
         : UPLOAD_ERR_NO_FILE;
     $reuseScan = $fileError === UPLOAD_ERR_NO_FILE
-        && (string)$contract['status'] === 'rejected'
-        && (int)($contract['scan_file_id'] ?? 0) > 0;
+        && $status === 'rejected'
+        && $existingFileId > 0;
 
     if ($reuseScan) {
         $contract['status'] = 'on_review';
+        if (!$isLegacy) {
+            $contract['file_phase'] = $phase;
+        }
         $contract['updated_at'] = date('c');
         $contract['reject_reason'] = '';
         $contract['approvals'] = [];
@@ -1470,20 +1577,25 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
         $contract['history'][] = [
             'at'     => date('c'),
             'by'     => $viewerId,
-            'action' => 'resubmitted',
-            'note'   => 'Скан оставлен без замены',
+            'action' => $isVersion ? 'version_resubmitted' : ($isLegacy ? 'resubmitted' : 'signed_resubmitted'),
+            'note'   => $isVersion ? 'Версия оставлена без замены' : 'Файл оставлен без замены',
         ];
 
         b24_registry_update($ctx, $contract);
         b24_contract_save($contract);
-        b24_log('contract: отправлен повторно без замены скана', ['id' => $contract['id']]);
+        b24_log('contract: отправлен повторно без замены файла', [
+            'id' => $contract['id'],
+            'phase' => $isLegacy ? 'legacy' : $phase,
+        ]);
         b24_contract_notify_scan($ctx, $contract);
 
         return ['contract' => $contract, 'warning' => null];
     }
 
     if ($fileError === UPLOAD_ERR_NO_FILE) {
-        return ['error' => 'Выберите файл скана.'];
+        return ['error' => $isVersion
+            ? 'Выберите файл версии на подписание.'
+            : 'Выберите файл подписанной версии.'];
     }
     if ((int)$file['error'] !== UPLOAD_ERR_OK) {
         $reason = (int)$file['error'] === UPLOAD_ERR_INI_SIZE || (int)$file['error'] === UPLOAD_ERR_FORM_SIZE
@@ -1496,8 +1608,9 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
     if ($size <= 0) {
         return ['error' => 'Файл пустой.'];
     }
-    if ($size > (int)B24_SCAN_MAX_MB * 1024 * 1024) {
-        return ['error' => 'Файл больше ' . (int)B24_SCAN_MAX_MB . ' МБ.'];
+    $maxMb = $isVersion ? (int)B24_VERSION_MAX_MB : (int)B24_SCAN_MAX_MB;
+    if ($size > $maxMb * 1024 * 1024) {
+        return ['error' => 'Файл больше ' . $maxMb . ' МБ.'];
     }
 
     $tmpPath = (string)($file['tmp_name'] ?? '');
@@ -1505,13 +1618,17 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
         return ['error' => 'Файл не загружен.'];
     }
 
-    $fileName = trim((string)($file['name'] ?? 'scan'));
+    $fileName = trim((string)($file['name'] ?? ($isVersion ? 'version' : 'scan')));
     $fileName = preg_replace('~[\\\\/]+~', '_', $fileName);
     if ($fileName === '') {
-        $fileName = 'scan';
+        $fileName = $isVersion ? 'version' : 'scan';
     }
-    if (!b24_scan_allowed($fileName)) {
-        return ['error' => 'Формат скана не разрешён. Можно PDF, JPG или PNG.'];
+    if ($isVersion) {
+        if (!b24_contract_version_allowed($fileName)) {
+            return ['error' => 'Формат версии не разрешён. Можно DOC, DOCX, RTF, ODT, PDF, XLS, XLSX, TXT.'];
+        }
+    } elseif (!b24_scan_allowed($fileName)) {
+        return ['error' => 'Формат подписанной версии не разрешён. Можно PDF, JPG или PNG.'];
     }
 
     $upload = b24_upload_scan($ctx, $tmpPath, $fileName);
@@ -1519,14 +1636,28 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
         return ['error' => $upload['error']];
     }
 
-    // К задаче скан не прикрепляем: он появится там только после
-    // полного согласования, уже с суффиксом «_согласован».
-    $warning = null;
+    if ($isLegacy) {
+        $contract['scan_file_id'] = (int)$upload['file'];
+        $contract['scan_url'] = (string)$upload['url'];
+        $contract['scan_name'] = $fileName;
+        $contract['scan_at'] = date('c');
+        $historyAction = 'confirmed';
+    } elseif ($isVersion) {
+        $contract['version_file_id'] = (int)$upload['file'];
+        $contract['version_url'] = (string)$upload['url'];
+        $contract['version_name'] = $fileName;
+        $contract['version_at'] = date('c');
+        $contract['file_phase'] = 'version';
+        $historyAction = 'version_submitted';
+    } else {
+        $contract['scan_file_id'] = (int)$upload['file'];
+        $contract['scan_url'] = (string)$upload['url'];
+        $contract['scan_name'] = $fileName;
+        $contract['scan_at'] = date('c');
+        $contract['file_phase'] = 'signed';
+        $historyAction = 'signed_submitted';
+    }
 
-    $contract['scan_file_id'] = (int)$upload['file'];
-    $contract['scan_url'] = (string)$upload['url'];
-    $contract['scan_name'] = $fileName;
-    $contract['scan_at'] = date('c');
     $contract['status'] = 'on_review';
     $contract['updated_at'] = date('c');
     $contract['reject_reason'] = '';
@@ -1536,25 +1667,31 @@ function b24_contract_confirm(array &$ctx, string $contractId, $file): array
     $contract['history'][] = [
         'at'     => date('c'),
         'by'     => $viewerId,
-        'action' => 'confirmed',
+        'action' => $historyAction,
         'note'   => $fileName,
     ];
+
+    if (!$isLegacy) {
+        b24_post_final_message(
+            $ctx,
+            (int)$contract['task_id'],
+            $isVersion ? 'Версия на подписание' : 'Подписанная версия',
+            (int)$upload['file']
+        );
+    }
 
     b24_registry_update($ctx, $contract);
     b24_contract_save($contract);
 
-    b24_log('contract: скан приложен', [
-        'id'   => $contract['id'],
-        'file' => $upload['file'],
-        'by'   => $viewerId,
+    b24_log('contract: файл приложен', [
+        'id'    => $contract['id'],
+        'file'  => $upload['file'],
+        'phase' => $isLegacy ? 'legacy' : $phase,
+        'by'    => $viewerId,
     ]);
     b24_contract_notify_scan($ctx, $contract);
 
-    $result = ['contract' => $contract];
-    if ($warning !== null) {
-        $result['warning'] = 'Скан загружен, но не прикрепился к задаче: ' . $warning;
-    }
-    return $result;
+    return ['contract' => $contract, 'warning' => null];
 }
 
 /* ==================================================================
@@ -1614,6 +1751,35 @@ function b24_contract_approve(array &$ctx, string $contractId): array
         return ['contract' => $contract, 'finished' => false];
     }
 
+    // Первый этап: версия на подписание согласована. Задача остаётся
+    // открытой, инициатор должен приложить подписанную версию.
+    if (b24_contract_phase($contract) === 'version') {
+        $contract['status'] = 'awaiting_signature';
+        $contract['file_phase'] = 'signed';
+        $contract['version_approved_at'] = date('c');
+        $contract['version_approved_by'] = $viewerId;
+        $contract['approvals'] = [];
+        $stages = b24_contract_stages($contract);
+        $contract['approval_stage'] = $stages ? (int)$stages[0] : 1;
+        $contract['updated_at'] = date('c');
+        $contract['history'][] = [
+            'at'     => date('c'),
+            'by'     => $viewerId,
+            'action' => 'version_approved',
+            'note'   => 'Версия на подписание',
+        ];
+
+        b24_registry_update($ctx, $contract);
+        b24_contract_save($contract);
+        b24_log('contract: версия на подписание согласована', [
+            'id' => $contract['id'],
+            'by' => $viewerId,
+        ]);
+        b24_contract_notify_version_approved($ctx, $contract);
+
+        return ['contract' => $contract, 'finished' => false, 'awaiting_signature' => true];
+    }
+
     // Копируем итоговый договор в конечную папку с суффиксом «_согласован»
     // и добавляем его к черновикам задачи и реестра.
     if ((int)B24_SCAN_FOLDER_ID > 0 && (int)($contract['scan_file_id'] ?? 0) > 0) {
@@ -1663,13 +1829,25 @@ function b24_contract_approve(array &$ctx, string $contractId): array
     b24_contract_notify_closed($ctx, $contract);
     if ((int)($contract['company_id'] ?? 0) > 0) {
         $approvedAt = strtotime((string)($contract['approved_at'] ?? 'now')) ?: time();
+        $crmFiles = [];
+        if ((int)($contract['version_file_id'] ?? 0) > 0) {
+            $crmFiles[] = [
+                'id'   => (int)$contract['version_file_id'],
+                'name' => (string)($contract['version_name'] ?? 'version.docx'),
+            ];
+        }
+        if ((int)($contract['final_file_id'] ?? 0) > 0) {
+            $crmFiles[] = [
+                'id'   => (int)$contract['final_file_id'],
+                'name' => b24_final_file_name((string)($contract['scan_name'] ?? 'dogovor.pdf')),
+            ];
+        }
         b24_add_crm_company_comment(
             $ctx,
             (int)$contract['company_id'],
             'Договор согласован, файл во вложении (дата согласования: '
                 . date('d.m.Y', $approvedAt) . ').',
-            (int)($contract['final_file_id'] ?? 0),
-            b24_final_file_name((string)($contract['scan_name'] ?? 'dogovor.pdf'))
+            $crmFiles
         );
     }
 
@@ -1771,7 +1949,7 @@ function b24_contract_restore(array &$ctx, string $contractId): array
     }
 
     $restoreStatus = (string)($contract['archived_from_status'] ?? 'discussion');
-    if (!in_array($restoreStatus, ['discussion', 'on_review', 'rejected'], true)) {
+    if (!in_array($restoreStatus, ['discussion', 'on_review', 'awaiting_signature', 'rejected'], true)) {
         $restoreStatus = 'discussion';
     }
 
@@ -1834,7 +2012,7 @@ function b24_contract_involved(array $contract, int $viewerId): bool
 
 function b24_contract_can_confirm(array $contract, int $viewerId, bool $isAdmin): bool
 {
-    if (!in_array((string)$contract['status'], ['discussion', 'rejected'], true)) {
+    if (!in_array((string)$contract['status'], ['discussion', 'rejected', 'awaiting_signature'], true)) {
         return false;
     }
     return (int)$contract['initiator_id'] === $viewerId
@@ -1843,7 +2021,7 @@ function b24_contract_can_confirm(array $contract, int $viewerId, bool $isAdmin)
 
 function b24_contract_can_archive(array $contract, int $viewerId, bool $isAdmin): bool
 {
-    if (!in_array((string)($contract['status'] ?? ''), ['discussion', 'rejected', 'on_review'], true)) {
+    if (!in_array((string)($contract['status'] ?? ''), ['discussion', 'rejected', 'on_review', 'awaiting_signature'], true)) {
         return false;
     }
     return $isAdmin
@@ -1896,6 +2074,9 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
     $taskLink = (string)($contract['task_link'] ?? '');
     $scanUrl = (string)($contract['scan_url'] ?? '');
     $scanName = (string)($contract['scan_name'] ?? '');
+    $versionUrl = (string)($contract['version_url'] ?? '');
+    $versionName = (string)($contract['version_name'] ?? '');
+    $phase = b24_contract_phase($contract);
     $draftNames = array_values(array_filter(array_map('strval', (array)($contract['draft_file_names'] ?? []))));
     $finalName = (int)($contract['final_file_id'] ?? 0) > 0 && $draftNames
         ? (string)end($draftNames)
@@ -1917,6 +2098,21 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
     }
     if (!$files) {
         $files[] = '—';
+    }
+
+    $versionLink = '—';
+    if ($versionUrl !== '') {
+        $versionLink = '<a href="' . b24_h($versionUrl) . '" target="_blank" rel="noopener">'
+            . b24_h($versionName !== '' ? $versionName : 'версия') . '</a>';
+    } elseif ($versionName !== '') {
+        $versionLink = b24_h($versionName);
+    }
+    $signedLink = '—';
+    if ($scanUrl !== '') {
+        $signedLink = '<a href="' . b24_h($scanUrl) . '" target="_blank" rel="noopener">'
+            . b24_h($scanName !== '' ? $scanName : 'подписанная версия') . '</a>';
+    } elseif ($finalName !== '') {
+        $signedLink = b24_h($finalName) . ' (в задаче)';
     }
 
     $rows = [
@@ -1941,6 +2137,8 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
                 . $taskId . '</a>'
             : '—',
         'Вложения' => implode('<br>', $files),
+        'Версия на подписание' => $versionLink,
+        'Подписанная версия' => $signedLink,
     ];
     if ($status === 'rejected' && (string)($contract['reject_reason'] ?? '') !== '') {
         $rows['Причина возврата'] = b24_h((string)$contract['reject_reason']);
@@ -1956,6 +2154,11 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
     if ($history) {
         $historyLabels = [
             'created'       => 'создал договор',
+            'version_submitted' => 'приложил версию на подписание',
+            'signed_submitted'  => 'приложил подписанную версию',
+            'version_resubmitted' => 'повторно отправил версию на подписание',
+            'signed_resubmitted'  => 'повторно отправил подписанную версию',
+            'version_approved' => 'согласовал версию на подписание',
             'confirmed'     => 'приложил скан',
             'resubmitted'   => 'отправил повторно',
             'stage_approved' => 'согласовал стадию',
@@ -1984,10 +2187,16 @@ function b24_contract_details_html(array $contract, int $viewerId, bool $isAdmin
     $detailActions = [];
     if (b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
         $resubmit = $status === 'rejected';
-        $label = $resubmit ? 'Отправить на согласование повторно'
-            : ((int)($contract['initiator_id'] ?? 0) === $viewerId ? 'Подтвердить согласование' : 'Приложить скан');
-        $detailActions[] = '<button type="button" class="btn-small btn-confirm" data-action="'
-            . ($resubmit ? 'resubmit' : 'confirm') . '" data-id="' . b24_h($id) . '">'
+        $signedPhase = $phase === 'signed' || $status === 'awaiting_signature';
+        if ($signedPhase) {
+            $label = $resubmit ? 'Заменить подписанную версию' : 'Прикрепить подписанную версию';
+            $action = $resubmit ? 'resubmit_signed' : 'signed';
+        } else {
+            $label = $resubmit ? 'Заменить версию на подписание' : 'Прикрепить версию на подписание';
+            $action = $resubmit ? 'resubmit' : 'confirm';
+        }
+        $detailActions[] = '<button type="button" class="btn-small btn-danger" data-action="'
+            . $action . '" data-id="' . b24_h($id) . '">'
             . $label . '</button>';
     }
     if (b24_contract_can_approve($contract, $viewerId)) {
@@ -2048,13 +2257,21 @@ function b24_contract_row_html(array $contract, int $viewerId, bool $isAdmin): s
 
     $actions = [];
     $isInitiator = (int)($contract['initiator_id'] ?? 0) === $viewerId;
+    $phase = b24_contract_phase($contract);
     if ($status === 'approved') {
         $actions[] = '<button type="button" class="btn-small btn-ghost" data-action="details" data-id="'
             . b24_h($id) . '">Согласовано, посмотреть историю</button>';
     } elseif ($isInitiator && b24_contract_can_confirm($contract, $viewerId, $isAdmin)) {
-        $action = $status === 'rejected' ? 'resubmit' : 'confirm';
+        $signedPhase = $phase === 'signed' || $status === 'awaiting_signature';
+        if ($signedPhase) {
+            $action = $status === 'rejected' ? 'resubmit_signed' : 'signed';
+            $label = $status === 'rejected' ? 'Заменить подписанную версию' : 'Прикрепить подписанную версию';
+        } else {
+            $action = $status === 'rejected' ? 'resubmit' : 'confirm';
+            $label = $status === 'rejected' ? 'Заменить версию на подписание' : 'Прикрепить версию на подписание';
+        }
         $actions[] = '<button type="button" class="btn-small btn-danger" data-action="' . $action
-            . '" data-id="' . b24_h($id) . '">Прикрепить скан договора</button>';
+            . '" data-id="' . b24_h($id) . '">' . $label . '</button>';
     } else {
         $actions[] = '<button type="button" class="btn-small btn-danger" data-action="details" data-id="'
             . b24_h($id) . '">Перейти к согласованию</button>';

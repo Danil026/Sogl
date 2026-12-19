@@ -45,8 +45,8 @@ function b24_registry_schema(): array
         'scan'         => ['NAME' => 'Скан договора',   'TYPE' => 'S',           'CODE' => 'SCAN',        'SORT' => 900],
         'document_type' => ['NAME' => 'Тип документа',  'TYPE' => 'S',           'CODE' => 'DOCUMENT_TYPE','SORT' => 120],
         'contract_json' => ['NAME' => 'Служебные данные','TYPE' => 'S',          'CODE' => 'CONTRACT_JSON','SORT' => 950],
-        'scan_final'   => ['NAME' => 'Скан (файл)',     'TYPE' => 'S:DiskFile',  'CODE' => 'SCAN_FINAL',  'SORT' => 910],
-        'contract_file'=> ['NAME' => 'Договор (файл)',  'TYPE' => 'S:DiskFile',  'CODE' => 'CONTRACT_FILE','SORT' => 915],
+        'scan_final'   => ['NAME' => 'Подписанная версия (файл)', 'TYPE' => 'S:DiskFile', 'CODE' => 'SCAN_FINAL', 'SORT' => 910],
+        'contract_file'=> ['NAME' => 'Версия на подписание (файл)', 'TYPE' => 'S:DiskFile', 'CODE' => 'CONTRACT_FILE', 'SORT' => 915],
         'draft_files'  => ['NAME' => 'Черновик договора','TYPE' => 'S:DiskFile', 'CODE' => 'DRAFT_FILES', 'SORT' => 920, 'MULTIPLE' => 'Y'],
     ];
 }

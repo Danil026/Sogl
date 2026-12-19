@@ -109,9 +109,10 @@ function b24_action_confirm_contract(): void
     $token = (string)($_POST['page_token'] ?? '');
     $contractId = (string)($_POST['contract_id'] ?? '');
     $file = $_FILES['scan'] ?? null;
+    $phase = (string)($_POST['phase'] ?? '');
 
-    $result = b24_user_mutate($token, function (array &$ctx) use ($contractId, $file) {
-        return b24_contract_confirm($ctx, $contractId, $file);
+    $result = b24_user_mutate($token, function (array &$ctx) use ($contractId, $file, $phase) {
+        return b24_contract_confirm($ctx, $contractId, $file, $phase);
     });
 
     if ($result === null) {
@@ -152,6 +153,8 @@ function b24_action_approve_contract(): void
         'success'  => true,
         'contract' => $result['contract'],
         'warning'  => (string)($result['warning'] ?? ''),
+        'finished' => !empty($result['finished']),
+        'awaiting_signature' => !empty($result['awaiting_signature']),
     ]);
 }
 

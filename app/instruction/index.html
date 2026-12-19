@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Согласование договоров — инструкция</title>
+<style>
+    :root {
+        --blue: #2e5bff;
+        --red: #d92d20;
+        --green: #1f9d4d;
+        --text: #1a202c;
+        --muted: #667085;
+        --border: #dfe3ec;
+        --bg: #f4f6f8;
+    }
+    * { box-sizing: border-box; }
+    body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 16px/1.6 "Segoe UI", Arial, sans-serif;
+    }
+    .page { max-width: 1100px; margin: 0 auto; padding: 0 22px 56px; }
+    header {
+        margin: 0 -22px 28px;
+        padding: 42px 22px 36px;
+        background: linear-gradient(135deg, #1746d6, #2e5bff 58%, #5b7cff);
+        color: #fff;
+    }
+    header .inner { max-width: 1056px; margin: 0 auto; }
+    .badge {
+        display: inline-block;
+        padding: 5px 12px;
+        border-radius: 999px;
+        background: rgba(255,255,255,.16);
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: .02em;
+    }
+    h1 { margin: 14px 0 8px; font-size: 34px; line-height: 1.2; }
+    header p { margin: 0; max-width: 760px; color: rgba(255,255,255,.86); }
+    .flow {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 10px;
+        margin: 26px 0 34px;
+    }
+    .flow div {
+        position: relative;
+        background: #fff;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px 14px 14px 18px;
+        font-size: 14px;
+        line-height: 1.4;
+    }
+    .flow div::before {
+        content: "";
+        position: absolute;
+        left: 0; top: 0; bottom: 0;
+        width: 4px;
+        border-radius: 12px 0 0 12px;
+        background: var(--blue);
+    }
+    .flow strong { display: block; margin-bottom: 3px; }
+    .flow span { color: var(--muted); font-size: 13px; }
+    section {
+        background: #fff;
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 24px 28px;
+        margin: 0 0 18px;
+    }
+    h2 { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; font-size: 22px; }
+    .num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 32px; height: 32px;
+        flex: 0 0 32px;
+        border-radius: 50%;
+        background: #edf2ff;
+        color: var(--blue);
+        font-size: 16px;
+        font-weight: 700;
+    }
+    h3 { margin: 20px 0 6px; font-size: 17px; }
+    p { margin: 0 0 10px; }
+    ul, ol { margin: 8px 0 12px; padding-left: 22px; }
+    li { margin: 5px 0; }
+    .muted { color: var(--muted); }
+    .note {
+        background: #f7f9ff;
+        border: 1px solid #dbe4ff;
+        border-left: 4px solid var(--blue);
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin: 14px 0 0;
+        font-size: 14px;
+    }
+    .warn {
+        background: #fff7f6;
+        border-color: #ffd9d4;
+        border-left-color: var(--red);
+    }
+    .two-col {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 24px;
+        align-items: start;
+    }
+    .diagram {
+        margin: 0 0 22px;
+        padding: 18px 20px 14px;
+        background: #fff;
+        border: 1px solid var(--border);
+        border-radius: 16px;
+    }
+    .diagram img { border: 0; box-shadow: none; }
+    figure { margin: 16px 0 0; }
+    figure img {
+        display: block;
+        width: 100%;
+        height: auto;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        box-shadow: 0 8px 26px rgba(23, 70, 214, .10);
+        cursor: zoom-in;
+    }
+    .zoom-hint { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+    .lightbox {
+        position: fixed;
+        inset: 0;
+        z-index: 1000;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 28px;
+        background: rgba(9, 13, 25, .88);
+        cursor: zoom-out;
+    }
+    .lightbox.is-open { display: flex; }
+    .lightbox img {
+        max-width: 96vw;
+        max-height: 92vh;
+        border-radius: 10px;
+        box-shadow: 0 18px 60px rgba(0, 0, 0, .45);
+        cursor: zoom-out;
+    }
+    figcaption { margin-top: 7px; color: var(--muted); font-size: 13px; }
+    .btn {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 6px;
+        font-weight: 600;
+        font-size: .93em;
+        white-space: nowrap;
+    }
+    .btn-red { background: #fde8e6; color: #b42318; }
+    .btn-green { background: #e7f7ec; color: #166534; }
+    .btn-blue { background: #eaf0ff; color: #1d4ed8; }
+    .btn-grey { background: #eef1f6; color: #374151; }
+    .where {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 8px;
+        font-size: 14px;
+    }
+    .where th, .where td {
+        border-bottom: 1px solid var(--border);
+        padding: 9px 10px;
+        text-align: left;
+        vertical-align: top;
+    }
+    .where th { color: var(--muted); font-weight: 600; }
+    .where tr:last-child td { border-bottom: 0; }
+    footer {
+        text-align: center;
+        color: var(--muted);
+        font-size: 13px;
+        margin-top: 28px;
+    }
+    @media (max-width: 820px) {
+        .flow { grid-template-columns: 1fr 1fr; }
+        .two-col { grid-template-columns: 1fr; }
+        header { padding: 30px 22px 28px; }
+        section { padding: 20px 18px; }
+    }
+    @media print {
+        body { background: #fff; }
+        header { background: #1746d6 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        section { break-inside: avoid; box-shadow: none; }
+        .flow { grid-template-columns: repeat(5, 1fr); }
+    }
+</style>
+</head>
+<body>
+<header>
+    <div class="inner">
+        <span class="badge">Инструкция пользователя</span>
+        <h1>Согласование договоров</h1>
+        <p>Как создать согласование, приложить версию на подписание, получить проверку и закрыть задачу подписанным договором.</p>
+    </div>
+</header>
+
+<div class="page">
+
+    <figure class="diagram">
+        <img src="images/05-flow.png" alt="Блок-схема процесса согласования">
+        <figcaption>Схема процесса: запуск → обсуждение → итоговая версия Word → проверка → подписание → скан → закрытие задачи.</figcaption>
+    </figure>
+    <p class="zoom-hint">Все изображения в инструкции можно открыть крупнее — нажмите на картинку.</p>
+
+    <section>
+        <h2><span class="num">1</span> Создание согласования</h2>
+        <div class="two-col">
+            <div>
+                <p>Откройте вкладку <strong>«Новое согласование»</strong> и заполните форму:</p>
+                <ul>
+                    <li><strong>Компания</strong> — из списка CRM или вручную.</li>
+                    <li><strong>Тип документа</strong> — договор, дополнительное соглашение или иное.</li>
+                    <li><strong>Описание задачи</strong> — обязательно.</li>
+                    <li><strong>Исполнитель</strong> — обязательное поле, по умолчанию инициатор.</li>
+                    <li><strong>Соисполнители</strong> — необязательно.</li>
+                    <li><strong>Наблюдатели</strong> — подставляются из настроек.</li>
+                    <li><strong>Крайний срок</strong> — обязателен.</li>
+                </ul>
+                <p>Проверяющие в форме не выбираются — они назначаются в настройках и подставляются автоматически.</p>
+                <p>После создания договор появляется на вкладке <strong>«Договоры»</strong> и в реестре. Далее создаётся задача — об этом следующий пункт.</p>
+            </div>
+            <div>
+                <figure>
+                    <img src="images/06-new-approval.png" alt="Окно запуска согласования с примером заполнения">
+                    <figcaption>Окно «Запустить согласование» с примером заполнения формы.</figcaption>
+                </figure>
+            </div>
+        </div>
+    </section>
+
+    <section>
+        <h2><span class="num">2</span> Задача создана: подтвердите отсутствие замечаний</h2>
+        <p>После нажатия <strong>«Создать задачу и согласование»</strong> создаётся задача в Битрикс24. В ней участвуют инициатор, исполнитель, соисполнители, наблюдатели и проверяющие.</p>
+        <p>Каждый заинтересованный участник открывает задачу, знакомится с договором и пишет в комментариях, что <strong>замечаний нет</strong>. Если замечания есть — их нужно перечислить в комментарии.</p>
+        <div class="note">Пока все участники не подтвердят, что замечаний нет, итоговую версию Word прикладывать не нужно. После подтверждения инициатор переходит к следующему шагу.</div>
+        <figure>
+            <img src="images/07-task-confirm.png" alt="Задача Битрикс24 с подтверждениями отсутствия замечаний">
+            <figcaption>Пример: участники подтверждают в комментариях задачи, что замечаний нет.</figcaption>
+        </figure>
+    </section>
+
+    <section>
+        <h2><span class="num">3</span> Инициатор прикладывает итоговую версию Word</h2>
+        <p>Когда все заинтересованные пользователи ознакомились с договором и внесли правки, инициатор нажимает красную кнопку <span class="btn btn-red">Прикрепить версию на подписание</span>.</p>
+        <div class="two-col">
+            <div>
+                <p>Выберите итоговую версию договора:</p>
+                <ul>
+                    <li>DOC, DOCX, RTF, ODT, PDF, XLS, XLSX или TXT;</li>
+                    <li>размер — до 20 МБ.</li>
+                </ul>
+                <p>После загрузки:</p>
+                <ul>
+                    <li>статус меняется на <strong>«На проверке»</strong>;</li>
+                    <li>в чат задачи добавляется сообщение <strong>«Версия на подписание»</strong> с файлом;</li>
+                    <li>проверяющему приходит уведомление со ссылкой на приложение и задачу.</li>
+                </ul>
+                <div class="note">Версия сохраняется в реестре в колонке <strong>«Версия на подписание (файл)»</strong>.</div>
+            </div>
+            <div>
+                <figure>
+                    <img src="images/02-version-upload.png" alt="Окно загрузки версии на подписание">
+                    <figcaption>Окно загрузки версии на подписание.</figcaption>
+                </figure>
+            </div>
+        </div>
+    </section>
+
+    <section>
+        <h2><span class="num">4</span> Проверяющий проверяет версию</h2>
+        <div class="two-col">
+            <div>
+                <p>Проверяющий открывает договор кнопкой <span class="btn btn-red">Перейти к согласованию</span> и в отдельном окне нажимает:</p>
+                <ul>
+                    <li><span class="btn btn-green">Согласовать</span> — версия принята;</li>
+                    <li><span class="btn btn-grey">Вернуть</span> — вернуть на доработку (причина обязательна).</li>
+                </ul>
+                <p>Если проверяющих несколько, договор проходит стадии по очереди. Одинаковая стадия — проверяющие заменяют друг друга.</p>
+                <p>После согласования итоговой версии Word на последней стадии:</p>
+                <ul>
+                    <li>статус становится <strong>«Ожидает подписания»</strong>;</li>
+                    <li>договор можно подписывать;</li>
+                    <li>задача остаётся открытой;</li>
+                    <li>инициатору приходит уведомление с просьбой приложить подписанную версию.</li>
+                </ul>
+            </div>
+            <div>
+                <figure>
+                    <img src="images/03-contract-modal.png" alt="Окно согласования: файлы, задача и кнопки">
+                    <figcaption>Окно согласования: номер, задача, версия на подписание, кнопки «Согласовать» и «Вернуть».</figcaption>
+                </figure>
+            </div>
+        </div>
+
+        <h3>Возврат на доработку</h3>
+        <div class="two-col">
+            <div>
+                <p>Проверяющий может вернуть договор на любом из двух этапов. Причина возврата <strong>обязательна</strong>.</p>
+                <ul>
+                    <li>Возврат версии на подписание — инициатор видит кнопку <span class="btn btn-red">Заменить версию на подписание</span>.</li>
+                    <li>Возврат подписанной версии — кнопка <span class="btn btn-red">Заменить подписанную версию</span>.</li>
+                </ul>
+                <p>После замены проверка начинается заново с первой стадии. Причину возврата видно в окне согласования.</p>
+                <div class="note warn">Без причины кнопка «Вернуть» не отправит договор на доработку.</div>
+            </div>
+            <div>
+                <figure>
+                    <img src="images/04-rejected.png" alt="Окно возврата на доработку с причиной">
+                    <figcaption>Возврат на доработку: причина и кнопка замены версии.</figcaption>
+                </figure>
+            </div>
+        </div>
+    </section>
+
+    <section>
+        <h2><span class="num">5</span> Инициатор прикладывает скан договора</h2>
+        <p>Когда версия Word согласована, договор можно подписывать. После подписания инициатор нажимает красную кнопку <span class="btn btn-red">Прикрепить подписанную версию</span> и прикладывает скан договора.</p>
+        <ul>
+            <li>Формат: <strong>PDF, JPG или PNG</strong>.</li>
+            <li>Размер: до 10 МБ.</li>
+            <li>В чат задачи добавляется сообщение <strong>«Подписанная версия»</strong> с файлом.</li>
+            <li>Статус снова меняется на <strong>«На проверке»</strong>, проверяющий получает уведомление.</li>
+        </ul>
+        <p>Проверяющий проверяет подписанную версию ещё раз — тем же окном <strong>«Перейти к согласованию»</strong>.</p>
+    </section>
+
+    <section>
+        <h2><span class="num">6</span> Закрытие и результат</h2>
+        <p>После <span class="btn btn-green">Согласовать</span> на последней стадии подписанной версии:</p>
+        <ul>
+            <li>статус становится <strong>«Согласовано»</strong>;</li>
+            <li>задача закрывается, в неё добавляется файл <strong>..._согласован</strong> и сообщение «Договор согласован, файл во вложении.»;</li>
+            <li>в реестре заполняется колонка <strong>«Подписанная версия (файл)»</strong>;</li>
+            <li>в карточку CRM-компании добавляется <strong>одно</strong> сообщение с двумя файлами: версия на подписание и подписанная версия;</li>
+            <li>инициатору приходит уведомление «Задача №… закрыта» со ссылкой на задачу.</li>
+        </ul>
+        <p>В строке договора кнопка меняется на <span class="btn btn-grey">Согласовано, посмотреть историю</span> — в окне видны файлы, участники и хронология.</p>
+    </section>
+
+    <section>
+        <h2><span class="num">?</span> Где что смотреть</h2>
+        <table class="where">
+            <tr><th>Где</th><th>Что там</th></tr>
+            <tr><td>Вкладка «Договоры»</td><td>Все доступные договоры, статусы, фильтры «Мои в работе», «На согласовании», «Мои доработки», поиск и сортировка.</td></tr>
+            <tr><td>Окно согласования</td><td>Номер, компания, задача, версия на подписание, подписанная версия, проверяющие, срок, история и действия.</td></tr>
+            <tr><td>Уведомления Битрикс24</td><td>Проверяющему — о новой версии; инициатору — о возврате, необходимости приложить подписанную версию и закрытии задачи.</td></tr>
+            <tr><td>Реестр договоров</td><td>Строка договора с номером, компанией, статусом, задачей, версией на подписание и подписанной версией.</td></tr>
+            <tr><td>Карточка CRM-компании</td><td>Комментарий последнего согласовавшего с двумя файлами.</td></tr>
+            <tr><td>«Доп. действия» (⋮)</td><td>Отправка в архив; вернуть из архива может администратор.</td></tr>
+        </table>
+    </section>
+
+    <footer>
+        Согласование договоров · версия 9.0 · инструкция для пользователей
+    </footer>
+</div>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-label="Просмотр изображения">
+    <img id="lightboxImage" src="" alt="">
+</div>
+
+<script>
+(function () {
+    var lightbox = document.getElementById('lightbox');
+    var lightboxImage = document.getElementById('lightboxImage');
+    var images = document.querySelectorAll('figure img');
+
+    function close() {
+        lightbox.classList.remove('is-open');
+        lightboxImage.src = '';
+        document.body.style.overflow = '';
+    }
+
+    function open(img) {
+        lightboxImage.src = img.currentSrc || img.src;
+        lightboxImage.alt = img.alt || '';
+        lightbox.classList.add('is-open');
+        document.body.style.overflow = 'hidden';
+    }
+
+    images.forEach(function (img) {
+        img.setAttribute('tabindex', '0');
+        img.setAttribute('role', 'button');
+        img.setAttribute('title', 'Нажмите, чтобы увеличить');
+        img.addEventListener('click', function () { open(img); });
+        img.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                open(img);
+            }
+        });
+    });
+
+    lightbox.addEventListener('click', close);
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape' && lightbox.classList.contains('is-open')) {
+            close();
+        }
+    });
+})();
+</script>
+</body>
+</html>
